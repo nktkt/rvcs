@@ -401,6 +401,155 @@ fn status_reports_both_comparisons_and_untracked_paths_in_order() {
     assert_eq!(tip(root, "main"), previous_tip);
 }
 
+#[test]
+fn status_untracked_discovery_rechecks_directory_entries_and_index_membership() {
+    let temp = repository();
+    let root = temp.path();
+    let sub = root.join("src/nested");
+    fs::create_dir_all(&sub).unwrap();
+    for name in ["keep", "old", "remove"] {
+        fs::write(sub.join(name), name).unwrap();
+    }
+    commit_all(root, "all files tracked");
+    assert_eq!(run(&sub, &["status"]), "Working tree clean.\n");
+
+    fs::write(sub.join("new"), "new").unwrap();
+    fs::rename(sub.join("old"), sub.join("renamed")).unwrap();
+    fs::remove_file(sub.join("remove")).unwrap();
+    assert_eq!(
+        run(&sub, &["status"]),
+        concat!(
+            "Changes not staged for commit:\n  deleted: src/nested/old\n  deleted: src/nested/remove\n\n",
+            "Untracked files:\n  src/nested/new\n  src/nested/renamed\n"
+        )
+    );
+    fs::remove_file(sub.join("new")).unwrap();
+    run(&sub, &["add", "."]);
+    #[cfg(unix)]
+    let cache_eligible = {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let chain =
+            [root.to_owned(), root.join("src"), sub.clone()].map(|path| path.metadata().unwrap());
+        let eligible = chain
+            .iter()
+            .all(|m| m.dev() != 0 && m.ino() != 0 && m.ctime() > 0 && m.ctime_nsec() > 0);
+        if eligible {
+            // Directory timestamps from the current clock tick are ambiguous.
+            let latest = chain
+                .iter()
+                .map(|m| m.ctime().max(m.mtime()))
+                .max()
+                .unwrap();
+            let next_second = UNIX_EPOCH + Duration::from_secs(latest as u64 + 1);
+            if let Ok(delay) = next_second.duration_since(SystemTime::now()) {
+                std::thread::sleep(delay);
+            }
+        }
+        eligible
+    };
+    let all_staged = concat!(
+        "Changes to be committed:\n  deleted: src/nested/old\n",
+        "  deleted: src/nested/remove\n  added: src/nested/renamed\n"
+    );
+    assert_eq!(run(&sub, &["status"]), all_staged);
+    #[cfg(unix)]
+    if cache_eligible {
+        use rvcs::{commands::status::run_profiled, repo::Repository};
+        let (report, metrics) = run_profiled(&Repository::discover(&sub).unwrap()).unwrap();
+        assert_eq!(report, all_staged);
+        assert!(metrics.untracked_dirs_skipped > 0, "{metrics:?}");
+    }
+
+    // Only the index changes. An all-tracked directory now contains an untracked file.
+    let dir_mtime = sub.metadata().unwrap().modified().unwrap();
+    run(&sub, &["restore", "--staged", "renamed"]);
+    assert_eq!(sub.metadata().unwrap().modified().unwrap(), dir_mtime);
+    assert_eq!(
+        run(&sub, &["status"]),
+        concat!(
+            "Changes to be committed:\n  deleted: src/nested/old\n  deleted: src/nested/remove\n\n",
+            "Untracked files:\n  src/nested/renamed\n"
+        )
+    );
+}
+
+#[test]
+fn status_untracked_discovery_reloads_parent_and_nested_ignore_rules() {
+    let temp = repository();
+    let root = temp.path();
+    let deep = root.join("src/deep");
+    fs::create_dir_all(&deep).unwrap();
+    let global = root.join(".gitignore");
+    let local = root.join("src/.rvcsignore");
+    fs::write(&global, "*.tmp\n").unwrap();
+    fs::write(&local, "*.log\n").unwrap();
+    for name in ["keep", "a.tmp", "b.log"] {
+        fs::write(deep.join(name), name).unwrap();
+    }
+    commit_all(root, "ignore two files");
+    assert_eq!(run(&deep, &["status"]), "Working tree clean.\n");
+
+    // Rewrite each rule in place, preserving its size and mtime. The names in
+    // src/deep are unchanged, but different files now pass the ignore filters.
+    let dir_mtime = deep.metadata().unwrap().modified().unwrap();
+    write_with_mtime(
+        &global,
+        b"*.zzz\n",
+        global.metadata().unwrap().modified().unwrap(),
+    );
+    assert_eq!(
+        run(&deep, &["status"]),
+        "Changes not staged for commit:\n  modified: .gitignore\n\nUntracked files:\n  src/deep/a.tmp\n"
+    );
+    write_with_mtime(
+        &local,
+        b"*.xyz\n",
+        local.metadata().unwrap().modified().unwrap(),
+    );
+    assert_eq!(deep.metadata().unwrap().modified().unwrap(), dir_mtime);
+    assert_eq!(
+        run(&deep, &["status"]),
+        concat!(
+            "Changes not staged for commit:\n  modified: .gitignore\n  modified: src/.rvcsignore\n\n",
+            "Untracked files:\n  src/deep/a.tmp\n  src/deep/b.log\n"
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_untracked_discovery_handles_replaced_directories_without_following_links() {
+    use std::os::unix::fs::symlink;
+    let temp = repository();
+    let root = temp.path();
+    let sub = root.join("src");
+    let replaced = root.join("docs");
+    fs::create_dir_all(sub.join("nested/.rvcs")).unwrap();
+    fs::write(sub.join("nested/.rvcs/private"), "metadata").unwrap();
+    fs::write(sub.join("code"), "code").unwrap();
+    fs::create_dir(&replaced).unwrap();
+    fs::write(replaced.join("file"), "tracked").unwrap();
+    commit_all(root, "original directories");
+    assert_eq!(run(&sub, &["status"]), "Working tree clean.\n");
+
+    let outside = tempdir().unwrap();
+    fs::write(outside.path().join("foreign"), "external").unwrap();
+    fs::remove_dir_all(&replaced).unwrap();
+    symlink(outside.path(), &replaced).unwrap();
+    assert_eq!(
+        run(&sub, &["status"]),
+        "Changes not staged for commit:\n  deleted: docs/file\n"
+    );
+    fs::remove_file(&replaced).unwrap();
+    fs::write(&replaced, "a new regular file").unwrap();
+    assert_eq!(
+        run(&sub, &["status"]),
+        "Changes not staged for commit:\n  deleted: docs/file\n\nUntracked files:\n  docs\n"
+    );
+}
+
 fn write_with_mtime(path: &Path, bytes: &[u8], mtime: std::time::SystemTime) {
     fs::write(path, bytes).unwrap();
     fs::File::options()

@@ -54,6 +54,7 @@ fn measure(
     index: &Index,
     expected_paths: &[&str],
     enforce_read_limit: bool,
+    enforce_pruning: bool,
 ) -> Result<()> {
     let reference = reference_status(repo, index, expected_paths)?;
     let (warmup, _) = status::run_profiled(repo)?;
@@ -63,6 +64,8 @@ fn measure(
     let mut trees = Vec::with_capacity(SAMPLES);
     let mut scans = Vec::with_capacity(SAMPLES);
     let mut reads = Vec::with_capacity(SAMPLES);
+    let mut visited = Vec::with_capacity(SAMPLES);
+    let mut skipped = Vec::with_capacity(SAMPLES);
     for sample in 1..=SAMPLES {
         let start = Instant::now();
         let (report, metrics) = status::run_profiled(repo)?;
@@ -79,17 +82,50 @@ fn measure(
                 metrics.content_reads
             );
         }
+        if enforce_pruning {
+            let leaves = index.entries.len() / FILES_PER_DIR;
+            ensure!(
+                metrics.untracked_dirs_skipped * 100 >= leaves * 90
+                    && metrics.untracked_entries_visited * 100 <= index.entries.len() * 15,
+                "{case} sample {sample} visited {} entries and skipped {} of {leaves} leaves",
+                metrics.untracked_entries_visited,
+                metrics.untracked_dirs_skipped
+            );
+        }
         totals.push(elapsed);
         trees.push(metrics.head_tree);
         scans.push(metrics.untracked_scan);
         reads.push(metrics.content_reads);
+        visited.push(metrics.untracked_entries_visited);
+        skipped.push(metrics.untracked_dirs_skipped);
     }
 
+    visited.sort_unstable();
+    skipped.sort_unstable();
     println!(
-        "{case:<28} {:>10.3} {:>10.3} {:>10.3}    {reads:?}",
+        "{case:<28} {:>10.3} {:>10.3} {:>10.3} {:>9} {:>9}    {reads:?}",
         median_ms(&mut totals),
         median_ms(&mut trees),
-        median_ms(&mut scans)
+        median_ms(&mut scans),
+        visited[SAMPLES / 2],
+        skipped[SAMPLES / 2]
+    );
+    Ok(())
+}
+
+fn check_untracked_invalidation(repo: &Repository) -> Result<()> {
+    let path = repo.root().join("d-001/new.txt");
+    fs::write(&path, b"new untracked file\n")?;
+    let added = status::run(repo)?;
+    ensure!(
+        added == "Untracked files:\n  d-001/new.txt\n",
+        "untracked addition mismatch: {added:?}"
+    );
+    fs::remove_file(path)?;
+    let removed = status::run(repo)?;
+    ensure!(
+        removed == "Working tree clean.\n",
+        "untracked removal mismatch: {removed:?}"
     );
     Ok(())
 }
@@ -166,6 +202,36 @@ fn create_fixture_files(root: &Path, file_count: usize, large: bool) -> Result<b
     Ok(false)
 }
 
+#[cfg(unix)]
+fn eligible_leaves(root: &Path, leaves: usize) -> Result<usize> {
+    use std::os::unix::fs::MetadataExt;
+
+    let now = jiff::Timestamp::now().as_second();
+    let eligible = |m: &fs::Metadata| {
+        m.dev() != 0
+            && m.ino() != 0
+            && (1..1_000_000_000).contains(&m.ctime_nsec())
+            && (0..1_000_000_000).contains(&m.mtime_nsec())
+            && (1..now).contains(&m.ctime())
+            && (1..now).contains(&m.mtime())
+    };
+    if !eligible(&fs::metadata(root)?) {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for dir in 0..leaves {
+        if eligible(&fs::metadata(root.join(format!("d-{dir:03}")))?) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(not(unix))]
+fn eligible_leaves(_root: &Path, _leaves: usize) -> Result<usize> {
+    Ok(0)
+}
+
 fn main() -> Result<()> {
     // cargo bench --bench status -- --large runs the 100,000-file clean case.
     let large = std::env::args().skip(1).any(|arg| arg == "--large");
@@ -201,18 +267,35 @@ fn main() -> Result<()> {
         "bulk mtimes must precede index publication"
     );
 
+    let leaves = file_count / FILES_PER_DIR;
+    let eligible = eligible_leaves(repo.root(), leaves)?;
+    let enforce_pruning = eligible * 100 >= leaves * 95;
     println!("{file_count} tracked files of {FILE_SIZE} bytes, {FILES_PER_DIR} per directory");
-    println!("One warmup and {SAMPLES} measured calls per case. Times are medians.");
+    println!(
+        "One warmup and {SAMPLES} measured calls per case. Times and traversal counts are medians."
+    );
+    if !enforce_pruning {
+        println!(
+            "Traversal bound skipped: {eligible} of {leaves} leaves have eligible directory stamps."
+        );
+    }
     if !enforce_read_limit {
         println!("Read-count bound skipped on a filesystem without usable subsecond Unix ctime.");
     }
     println!(
-        "{:<28} {:>10} {:>10} {:>10}    Working files read per run",
-        "Case", "Total ms", "HEAD ms", "Scan ms"
+        "{:<28} {:>10} {:>10} {:>10} {:>9} {:>9}    Working files read per run",
+        "Case", "Total ms", "HEAD ms", "Scan ms", "Visited", "Skipped"
     );
-    measure("Clean", &repo, &index, &[], enforce_read_limit)?;
+    measure(
+        "Clean",
+        &repo,
+        &index,
+        &[],
+        enforce_read_limit,
+        enforce_pruning,
+    )?;
     if large {
-        return Ok(());
+        return check_untracked_invalidation(&repo);
     }
 
     fs::File::options()
@@ -226,6 +309,7 @@ fn main() -> Result<()> {
         &index,
         &[PROBE],
         enforce_read_limit,
+        enforce_pruning,
     )?;
 
     fs::write(&probe, [0xa5; FILE_SIZE])?;
@@ -241,5 +325,10 @@ fn main() -> Result<()> {
         &index,
         &[PROBE],
         enforce_read_limit,
-    )
+        enforce_pruning,
+    )?;
+
+    // Only mutate leaf membership after all steady-state samples have been collected.
+    fs::write(&probe, repo.store().read_blob(index.entries[PROBE].id)?)?;
+    check_untracked_invalidation(&repo)
 }

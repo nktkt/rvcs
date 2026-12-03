@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs::{self, File, Metadata},
     io::{self, Write},
@@ -140,22 +141,12 @@ impl Repository {
         directories: BTreeSet<PathBuf>,
         files: &mut BTreeSet<String>,
     ) -> Result<()> {
-        // Start at the repository root so ignore rules above a selected directory are honored.
-        let mut builder = WalkBuilder::new(self.root());
-        builder
-            .standard_filters(false)
-            .git_ignore(true)
-            .require_git(false)
-            .add_custom_ignore_filename(".rvcsignore")
-            .follow_links(false)
-            .filter_entry(move |entry| {
-                entry.depth() == 0
-                    || (!entry.file_name().to_str().is_some_and(is_metadata_name)
-                        && directories.iter().any(|dir| {
-                            entry.path().starts_with(dir) || dir.starts_with(entry.path())
-                        }))
-            });
-        for entry in builder.build() {
+        let walk = self.worktree_walk(move |entry| {
+            directories
+                .iter()
+                .any(|dir| entry.path().starts_with(dir) || dir.starts_with(entry.path()))
+        });
+        for entry in walk {
             let entry = entry?;
             if let Some(error) = entry.error() {
                 return Err(error.clone().into());
@@ -165,6 +156,42 @@ impl Repository {
             }
         }
         Ok(())
+    }
+
+    /// Start at the repository root so ignore rules above a selected directory are honored.
+    pub(crate) fn worktree_walk(
+        &self,
+        include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+    ) -> ignore::Walk {
+        WalkBuilder::new(self.root())
+            .standard_filters(false)
+            .git_ignore(true)
+            .require_git(false)
+            .add_custom_ignore_filename(".rvcsignore")
+            .follow_links(false)
+            .filter_entry(move |entry| {
+                entry.depth() == 0
+                    || (!entry.file_name().to_str().is_some_and(is_metadata_name) && include(entry))
+            })
+            .build()
+    }
+
+    /// The no-follow walker already supplies rooted paths. A status lookup
+    /// needs only the index key, so it can avoid resolving each file on disk.
+    pub(crate) fn walked_key<'a>(&self, path: &'a Path) -> Result<Cow<'a, str>> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| Error::OutsideRepository(path.into()))?;
+        #[cfg(unix)]
+        {
+            relative.to_str().map(Cow::Borrowed).ok_or_else(|| {
+                Error::InvalidData(format!("path is not UTF-8: {}", relative.display()))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            slash_key(relative).map(Cow::Owned)
+        }
     }
 
     /// Inspect each component without traversing symlinks. A directory or a

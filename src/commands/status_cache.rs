@@ -2,10 +2,11 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 
+use super::cache_file;
 use crate::{
     index::{Index, IndexEntry},
     object::{FileMode, ObjectId},
-    repo::{Repository, atomic_write},
+    repo::Repository,
 };
 
 const FILE_NAME: &str = "status-cache";
@@ -150,36 +151,12 @@ impl StatusCache {
             return;
         }
         let path = repo.metadata_dir().join(FILE_NAME);
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && !meta.is_file()
-        {
-            return;
-        }
-        let Ok(payload) = postcard::to_stdvec(&self.entries) else {
-            return;
-        };
-        let mut bytes = Vec::with_capacity(MAGIC.len() + blake3::OUT_LEN + payload.len());
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
-        bytes.extend_from_slice(&payload);
-        // This file is an optimization. A read-only repository still has a status.
-        let _ = atomic_write(&path, &bytes);
+        cache_file::write(&path, MAGIC, &[], &self.entries);
     }
 }
 
 fn load_entries(path: &Path) -> Option<Entries> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    let (digest, payload) = bytes
-        .strip_prefix(MAGIC)?
-        .split_at_checked(blake3::OUT_LEN)?;
-    if blake3::hash(payload).as_bytes() != digest {
-        return None;
-    }
-    let (entries, trailing) = postcard::take_from_bytes(payload).ok()?;
-    trailing.is_empty().then_some(entries)
+    cache_file::read(path, MAGIC, &[])
 }
 
 #[cfg(all(test, unix))]

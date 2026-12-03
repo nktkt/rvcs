@@ -2,6 +2,11 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     fs::File,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,6 +19,7 @@ use crate::{
 
 use super::merge_state::{MergeState, in_scopes};
 use super::status_cache::StatusCache;
+use super::untracked_cache::UntrackedCache;
 
 #[derive(Debug, Default)]
 pub struct StatusMetrics {
@@ -23,6 +29,10 @@ pub struct StatusMetrics {
     pub head_tree: Duration,
     /// Time spent walking the worktree and identifying visible untracked paths.
     pub untracked_scan: Duration,
+    /// Entries yielded by the ignore-aware untracked walker, including the root.
+    pub untracked_entries_visited: usize,
+    /// Verified directories whose children the walker skipped.
+    pub untracked_dirs_skipped: usize,
 }
 
 pub fn run(repo: &Repository) -> Result<String> {
@@ -43,7 +53,7 @@ pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
         head_tree: start.elapsed(),
         ..Default::default()
     };
-    let index = Index::read(repo)?;
+    let (index, index_checksum) = Index::read_with_checksum(repo)?;
     let merge = MergeState::load(repo)?;
     let is_unresolved = |path: &str| {
         merge
@@ -79,13 +89,7 @@ pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
     cache.finish(repo, &index);
 
     let start = Instant::now();
-    let mut visible = BTreeSet::new();
-    repo.collect_files([repo.root().to_owned()].into(), &mut visible)?;
-    let untracked = visible
-        .into_iter()
-        .filter(|path| !index.entries.contains_key(path) && !is_unresolved(path))
-        .map(|path| format!("  {}", display_path(&path)))
-        .collect();
+    let untracked = untracked_files(repo, &index, &index_checksum, is_unresolved, &mut metrics)?;
     metrics.untracked_scan = start.elapsed();
 
     let mut sections = Vec::new();
@@ -126,6 +130,74 @@ pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
         sections.join("\n")
     };
     Ok((output, metrics))
+}
+
+fn untracked_files(
+    repo: &Repository,
+    index: &Index,
+    checksum: &blake3::Hash,
+    is_unresolved: impl Fn(&str) -> bool,
+    metrics: &mut StatusMetrics,
+) -> Result<Vec<String>> {
+    // WalkBuilder owns its predicate. Share the immutable cache with it
+    // until traversal is complete, then learn entries for the next status.
+    let state = Arc::new((UntrackedCache::load(repo, checksum), AtomicUsize::new(0)));
+    let filter_state = Arc::clone(&state);
+    let root = repo.clone();
+    let walk = repo.worktree_walk(move |entry| {
+        let (cache, skipped) = &*filter_state;
+        if entry.file_type().is_some_and(|t| t.is_dir())
+            && let Ok(key) = root.walked_key(entry.path())
+            && cache.matches(&key, entry.path())
+        {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
+
+    let mut candidates = BTreeSet::<PathBuf>::new();
+    let mut untracked = BTreeSet::new();
+    for entry in walk {
+        let entry = entry?;
+        if let Some(error) = entry.error() {
+            return Err(error.clone().into());
+        }
+        metrics.untracked_entries_visited += 1;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            let key = repo.walked_key(path)?;
+            if index.entries.contains_key(key.as_ref()) {
+                continue;
+            }
+            if !is_unresolved(&key) {
+                untracked.insert(key.into_owned());
+            }
+        }
+        // A visible subdirectory, special file or untracked name rules its
+        // parent out. The raw proof below also checks ignored children.
+        if let Some(parent) = path.parent() {
+            candidates.remove(parent);
+        }
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            candidates.insert(path.to_owned());
+        }
+    }
+    let (mut cache, skipped) = Arc::into_inner(state).expect("walk released its predicate");
+    metrics.untracked_dirs_skipped = skipped.into_inner();
+    for path in candidates {
+        if let Ok(key) = repo.walked_key(&path) {
+            cache.verify_leaf(&key, &path, index);
+        }
+    }
+    cache.finish(repo);
+    Ok(untracked
+        .into_iter()
+        .map(|p| format!("  {}", display_path(&p)))
+        .collect())
 }
 
 fn working_change(

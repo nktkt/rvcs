@@ -15,4 +15,5 @@ mod merge_tree;
 pub mod restore;
 pub mod status;
 mod status_cache;
+mod tracked_files;
 mod untracked_cache;

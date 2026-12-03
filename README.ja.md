@@ -1,0 +1,46 @@
+# rvcs クイックスタート
+
+rvcs は Rust 製の小さなバージョン管理システムです。ファイルの内容から ID を計算し、同じ内容は一度だけ保存します。履歴はリポジトリ直下の `.rvcs/` に記録されます。[English README](README.md)
+
+## インストール
+
+Rust と Cargo が使える環境で、次のコマンドを実行します。
+
+```sh
+cargo install --locked --git https://github.com/nktkt/rvcs
+rvcs --version
+```
+
+## 最初のコミット
+
+新しく作る `rvcs-demo` で、メモを1件記録します。`add` で次のコミットに含める内容を選び、`diff --staged` でその差分を確認できます。
+
+```sh
+rvcs init rvcs-demo
+cd rvcs-demo
+printf '最初のメモ\n' > notes.txt
+rvcs add notes.txt
+rvcs diff --staged
+rvcs commit -m "メモを追加"
+rvcs log -n 1
+```
+
+## ブランチで編集する
+
+`draft` ブランチでメモを追記し、`main` に戻って変更を取り込みます。
+
+```sh
+rvcs branch draft
+rvcs checkout draft
+printf '下書きで追記した行\n' >> notes.txt
+rvcs diff
+rvcs add notes.txt
+rvcs commit -m "メモに追記"
+rvcs checkout main
+rvcs merge draft
+rvcs status
+```
+
+マージで競合が起きたら、`rvcs status` で対象ファイルを確認します。残したい内容に編集し、各ファイルを `rvcs add` でステージします。たとえば `notes.txt` を解決したら `rvcs add notes.txt` を実行します。すべて解決したら `rvcs merge --continue` でマージを完了します。
+
+途中で取り消すには `rvcs merge --abort` を実行します。ステージ済みの内容とマージ対象のファイルが、マージ開始前の状態に戻ります。

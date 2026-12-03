@@ -21,6 +21,14 @@ pub enum Command {
         #[arg(required = true, num_args = 1..)]
         paths: Vec<PathBuf>,
     },
+    /// Unstage files or directories, keeping working files intact.
+    Restore {
+        /// Restore selected index entries from the current commit.
+        #[arg(long, required = true)]
+        staged: bool,
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+    },
     /// Record the staged snapshot.
     Commit {
         #[arg(short, long)]

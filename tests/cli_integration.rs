@@ -1115,3 +1115,147 @@ fn abort_recovers_untracked_contents_inside_a_replaced_conflict_directory() {
     assert_eq!(fs::read(shape.join("local.bin")).unwrap(), [0xff, 2, 5]);
     assert_eq!(fs::read(root.join(".rvcs/index")).unwrap(), index);
 }
+
+#[test]
+fn restore_staged_before_first_commit_preserves_worktree_and_validates_all_paths() {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("first"), [0xff, 1, 2]).unwrap();
+    fs::write(root.join("second"), "also staged\n").unwrap();
+    run(root, &["add", "."]);
+    let index = root.join(".rvcs/index");
+    let original = fs::read(&index).unwrap();
+    fail(root, &["restore", "first"]);
+    fail(root, &["restore", "--staged"]);
+    fail(root, &["restore", "--staged", "first", "../outside"]);
+    assert_eq!(fs::read(index).unwrap(), original);
+
+    let first = root.join("first");
+    let mtime = first.metadata().unwrap().modified().unwrap();
+    run(root, &["restore", "--staged", "first"]);
+    assert_eq!(fs::read(&first).unwrap(), [0xff, 1, 2]);
+    assert_eq!(first.metadata().unwrap().modified().unwrap(), mtime);
+    assert_eq!(
+        run(root, &["status"]),
+        concat!(
+            "Changes to be committed:\n  added: second\n\n",
+            "Untracked files:\n  first\n",
+        )
+    );
+}
+
+#[test]
+fn restore_staged_directory_and_multiple_paths_from_subdirectory() {
+    let repo = repository();
+    let root = repo.path();
+    let sub = root.join("sub");
+    fs::create_dir_all(sub.join("nested")).unwrap();
+    let change = sub.join("nested/change");
+    let missing = sub.join("nested/missing");
+    let same = root.join("also");
+    fs::write(&change, "one\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&change)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    fs::write(&missing, "removed on disk\n").unwrap();
+    fs::write(&same, "original\n").unwrap();
+    commit_all(root, "initial");
+    fs::write(&change, "two\n").unwrap();
+    fs::remove_file(&missing).unwrap();
+    fs::write(&same, "staged temporarily\n").unwrap();
+    fs::write(root.join("keep"), "keep this staged\n").unwrap();
+    run(root, &["add", "."]);
+    assert!(run(root, &["diff", "--staged"]).contains("+two"));
+    fs::write(&same, "original\n").unwrap();
+
+    run(&sub, &["restore", "--staged", "nested", "../also"]);
+    assert_eq!(fs::read(&change).unwrap(), b"two\n");
+    assert!(!missing.exists());
+    assert_eq!(
+        run(root, &["status"]),
+        concat!(
+            "Changes to be committed:\n  added: keep\n\n",
+            "Changes not staged for commit:\n  modified: sub/nested/change\n  deleted: sub/nested/missing\n",
+        )
+    );
+    // Restaging the same worktree bytes must not accept HEAD's blob via stale stat metadata.
+    run(&sub, &["add", "nested/change"]);
+    assert!(run(root, &["diff", "--staged"]).contains("+two"));
+}
+
+#[test]
+fn restore_staged_reopens_only_the_selected_merge_resolution() {
+    let repo = repository_with_conflicting_tips();
+    let root = repo.path();
+    fail(root, &["merge", "topic"]);
+    fs::write(root.join("story"), "first resolution\n").unwrap();
+    fs::write(root.join("other"), "keep this resolution\n").unwrap();
+    run(root, &["add", "story", "other"]);
+    assert!(unmerged_paths(root).is_empty());
+    let story = root.join("story");
+    fs::write(&story, "new working version\n").unwrap();
+
+    run(root, &["restore", "--staged", "story"]);
+    assert_eq!(unmerged_paths(root), ["story"]);
+    assert_eq!(fs::read(&story).unwrap(), b"new working version\n");
+    fail(root, &["merge", "--continue"]);
+    run(root, &["add", "story"]);
+    run(root, &["merge", "--continue"]);
+    let tree = committed_tree(root);
+    let store = ObjectStore::new(root.join(".rvcs/objects"));
+    assert_eq!(
+        store.read_blob(tree.entries["story"].id).unwrap(),
+        b"new working version\n"
+    );
+    assert_eq!(
+        store.read_blob(tree.entries["other"].id).unwrap(),
+        b"keep this resolution\n"
+    );
+    assert!(run(root, &["diff", "--staged"]).contains("+private staged version"));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_staged_recovers_executable_shape_without_following_a_worktree_symlink() {
+    use rvcs::{index::Index, object::FileMode, repo::Repository};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = repository();
+    let root = repo.path();
+    let tool = root.join("tool");
+    fs::write(&tool, "head executable\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(root, "executable");
+    let expected_id = committed_tree(root).entries["tool"].id;
+
+    fs::remove_file(&tool).unwrap();
+    fs::create_dir(&tool).unwrap();
+    fs::write(tool.join("child"), "staged child\n").unwrap();
+    fs::write(root.join("tool-extra"), "staged sibling\n").unwrap();
+    run(root, &["add", "."]);
+    let repository = Repository::discover(root).unwrap();
+    let staged = Index::read(&repository).unwrap();
+    assert!(staged.entries.contains_key("tool/child"));
+    assert!(!staged.entries.contains_key("tool"));
+
+    let outside = tempdir().unwrap();
+    let external_file = outside.path().join("child");
+    fs::write(&external_file, "external data\n").unwrap();
+    fs::remove_dir_all(&tool).unwrap();
+    symlink(outside.path(), &tool).unwrap();
+    let aliases = tempdir().unwrap();
+    let alias = aliases.path().join("repo-alias");
+    symlink(root, &alias).unwrap();
+    let selected = alias.join("tool");
+    run(root, &["restore", "--staged", selected.to_str().unwrap()]);
+    let after = Index::read(&repository).unwrap();
+    assert_eq!(after.entries["tool"].id, expected_id);
+    assert_eq!(after.entries["tool"].mode, FileMode::Executable);
+    assert!(!after.entries.contains_key("tool/child"));
+    assert_eq!(after.entries["tool-extra"], staged.entries["tool-extra"]);
+    assert_eq!(fs::read_link(tool).unwrap(), outside.path());
+    assert_eq!(fs::read(external_file).unwrap(), b"external data\n");
+}

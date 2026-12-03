@@ -29,6 +29,8 @@ rvcs status
 
 The last command prints `Working tree clean.`. To set the author for future commits, set `RVCS_AUTHOR_NAME` and `RVCS_AUTHOR_EMAIL` in your environment. The defaults are `Unknown` and `unknown@example.com`.
 
+If you stage an edit to `agenda.txt` too early, run `rvcs restore --staged agenda.txt`. Your edits stay in the working file. Review them with `rvcs diff` and run `rvcs add agenda.txt` when they are ready to commit.
+
 ## Try a merge conflict
 
 Continue in `meeting-notes`. Create a branch, change the meeting time, then edit the same line independently on `main`.
@@ -66,6 +68,8 @@ rvcs merge --continue
 rvcs status
 ```
 
+During a merge, unstaging a resolution with `rvcs restore --staged agenda.txt` reopens that conflict. You can revise the working file and stage it again before running `rvcs merge --continue`.
+
 To cancel a merge in progress, run `rvcs merge --abort`. It restores the pre-merge index and the affected working files, including after a partial resolution.
 
 ## Commands
@@ -74,6 +78,7 @@ To cancel a merge in progress, run `rvcs merge --abort`. It restores the pre-mer
 | --- | --- |
 | `rvcs init [path]` | Initialize a repository in the given directory or the current directory. |
 | `rvcs add <paths>...` | Stage files, directories, and deletions. Adding a resolved path marks its conflict as resolved. |
+| `rvcs restore --staged <paths>...` | Reset the selected index entries to the current commit, including entries under a selected directory. Before the first commit, remove them from the index. |
 | `rvcs status` | List staged changes, unstaged changes, untracked files, and unresolved paths. |
 | `rvcs diff` | Compare tracked working files with the index. |
 | `rvcs diff --staged` | Compare the index with the current commit. |

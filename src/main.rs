@@ -28,6 +28,10 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Add { paths } => {
             commands::add::run(&repo()?, &cwd, &paths).context("staging paths")?
         }
+        Command::Restore { staged, paths } => {
+            debug_assert!(staged, "clap requires --staged");
+            commands::restore::run(&repo()?, &cwd, &paths).context("unstaging paths")?
+        }
         Command::Commit { message } => writeln!(
             out,
             "{}",

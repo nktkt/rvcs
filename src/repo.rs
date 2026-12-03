@@ -97,6 +97,44 @@ impl Repository {
         }
     }
 
+    /// Resolve an index path lexically. A working file or directory may have
+    /// been deleted or replaced with a symlink since it was staged.
+    pub(crate) fn index_path(&self, cwd: &Path, path: &Path) -> Result<String> {
+        if path.as_os_str().is_empty() {
+            return Err(Error::InvalidData("empty restore path".into()));
+        }
+        let absolute = cwd.canonicalize()?.join(path);
+        let relative = match absolute.strip_prefix(&self.root) {
+            Ok(relative) => relative,
+            Err(_) => {
+                // Find the outermost spelling of the root (e.g. /var on macOS).
+                // A symlink inside it must still name its own index entry.
+                let alias = absolute
+                    .ancestors()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .find(|ancestor| ancestor.canonicalize().is_ok_and(|p| p == self.root))
+                    .ok_or_else(|| Error::OutsideRepository(path.into()))?;
+                absolute.strip_prefix(alias).expect("ancestor is a prefix")
+            }
+        };
+        let mut normalized = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => normalized.push(name),
+                Component::CurDir => {}
+                Component::ParentDir if normalized.pop() => {}
+                _ => return Err(Error::OutsideRepository(path.into())),
+            }
+        }
+        let key = slash_key(&normalized)?;
+        if !key.is_empty() {
+            validate_key(&key)?;
+        }
+        Ok(key)
+    }
+
     pub(crate) fn collect_files(
         &self,
         directories: BTreeSet<PathBuf>,

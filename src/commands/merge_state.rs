@@ -1,18 +1,23 @@
-use std::{collections::BTreeSet, fs, io, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    index::validate_key,
+    index::{Index, validate_key},
     object::ObjectId,
     refs,
     repo::{Repository, atomic_write},
 };
 
-use super::merge_backup;
+use super::{merge, merge_backup};
 
 const SESSION: &str = "merge-in-progress";
+const ORIGINAL_CONFLICTS: &str = "original-conflicts";
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct MergeState {
@@ -40,6 +45,68 @@ pub(super) fn require_idle(repo: &Repository) -> Result<()> {
         return Err(Error::InvalidData(
             "merge in progress; use rvcs merge --continue or --abort".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Called with the repository lock held. A conflict staged as a deletion can
+/// still match a pathspec even when neither HEAD nor the index has that file.
+pub(super) fn write_unstaged(
+    repo: &Repository,
+    index: &Index,
+    scopes: &BTreeSet<String>,
+    unmatched: &BTreeSet<String>,
+    index_changed: bool,
+) -> Result<()> {
+    let merge = MergeState::load(repo)?;
+    let roots = match &merge {
+        Some(state) => {
+            state.ensure_editable(repo)?;
+            state.original_conflicts(repo)?
+        }
+        None => BTreeSet::new(),
+    };
+    if let Some(path) = unmatched
+        .iter()
+        .find(|p| !p.is_empty() && !roots.iter().any(|root| Path::new(root).starts_with(p)))
+    {
+        return Err(Error::InvalidData(format!(
+            "path does not match a tracked file: {path}"
+        )));
+    }
+    let write_index = || {
+        if index_changed {
+            index.write(repo)
+        } else {
+            Ok(())
+        }
+    };
+    let Some(mut state) = merge else {
+        return write_index();
+    };
+    let previous = state.unresolved.clone();
+    for root in roots {
+        if scopes
+            .iter()
+            .any(|scope| Path::new(&root).starts_with(scope) || Path::new(scope).starts_with(&root))
+        {
+            state.unresolved.insert(root);
+        }
+    }
+    if previous == state.unresolved {
+        return write_index();
+    }
+    // Block --continue before undoing a resolution. If interrupted between
+    // the two atomic writes, retrying restore finishes resetting the index.
+    state.save(repo)?;
+    if let Err(error) = write_index() {
+        state.unresolved = previous;
+        state.save(repo).map_err(|rollback| {
+            Error::InvalidData(format!(
+                "{error}; failed to restore merge state: {rollback}"
+            ))
+        })?;
+        return Err(error);
     }
     Ok(())
 }
@@ -96,6 +163,40 @@ impl MergeState {
         )
     }
 
+    fn original_conflicts(&self, repo: &Repository) -> Result<BTreeSet<String>> {
+        let path = repo.metadata_dir().join(SESSION).join(ORIGINAL_CONFLICTS);
+        let roots = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let bytes = fs::read(&path)?;
+                let (roots, tail) = postcard::take_from_bytes::<BTreeSet<String>>(&bytes)?;
+                if !tail.is_empty() {
+                    return Err(Error::InvalidData(
+                        "trailing data in original merge conflicts".into(),
+                    ));
+                }
+                roots
+            }
+            Ok(_) => {
+                return Err(Error::InvalidData(
+                    "invalid original merge conflicts file".into(),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                merge::recompute_conflicts(repo, self)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if roots.is_empty()
+            || !roots.is_subset(&self.affected)
+            || !self.unresolved.is_subset(&roots)
+        {
+            return Err(Error::InvalidData(
+                "invalid original merge conflict scopes".into(),
+            ));
+        }
+        Ok(roots)
+    }
+
     pub fn backup(repo: &Repository) -> PathBuf {
         repo.metadata_dir().join(SESSION).join("backup")
     }
@@ -105,6 +206,10 @@ impl MergeState {
         let backup = tmp.path().join("backup");
         fs::create_dir(&backup)?;
         merge_backup::capture(repo, &backup, &self.affected)?;
+        atomic_write(
+            &tmp.path().join(ORIGINAL_CONFLICTS),
+            &postcard::to_stdvec(&self.unresolved)?,
+        )?;
         atomic_write(&tmp.path().join("state"), &postcard::to_stdvec(self)?)?;
         // Publish the recovery data before touching the worktree.
         fs::rename(tmp.path(), repo.metadata_dir().join(SESSION))?;
@@ -118,6 +223,86 @@ impl MergeState {
             repo.metadata_dir().join(SESSION),
             trash.path().join("completed"),
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{add, branch, checkout, commit, init};
+
+    #[test]
+    fn unstaging_deleted_resolution_matches_legacy_conflict_and_preserves_worktree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = init::run(dir.path())?;
+        let root = repo.root();
+        let file = root.join("file");
+        fs::write(&file, "base")?;
+        add::run(&repo, root, &["file".into()])?;
+        commit::run(&repo, "base")?;
+        branch::run(&repo, Some("topic"))?;
+        checkout::run(&repo, "topic")?;
+        fs::write(&file, "changed on topic")?;
+        add::run(&repo, root, &["file".into()])?;
+        commit::run(&repo, "topic")?;
+        checkout::run(&repo, "main")?;
+        fs::remove_file(&file)?;
+        add::run(&repo, root, &["file".into()])?;
+        commit::run(&repo, "main")?;
+        assert!(matches!(
+            merge::run(&repo, "topic"),
+            Err(Error::MergeConflict(_))
+        ));
+        fs::remove_file(&file)?;
+        add::run(&repo, root, &["file".into()])?;
+        assert!(MergeState::active(&repo)?.unresolved.is_empty());
+        // Sessions from before restore was implemented only contained `state`.
+        fs::remove_file(repo.metadata_dir().join(SESSION).join(ORIGINAL_CONFLICTS))?;
+        let index = Index::read(&repo)?;
+        assert!(!index.entries.contains_key("file"));
+        let mixed = BTreeSet::from(["file".into(), "missing".into()]);
+        assert!(write_unstaged(&repo, &index, &mixed, &mixed, false).is_err());
+        assert!(MergeState::active(&repo)?.unresolved.is_empty());
+        let scopes = BTreeSet::from(["file".into()]);
+        write_unstaged(&repo, &index, &scopes, &scopes, false)?;
+        assert_eq!(MergeState::active(&repo)?.unresolved, scopes);
+        assert_eq!(Index::read(&repo)?, index);
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_unchanged_child_reopens_its_structural_scope_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = init::run(dir.path())?;
+        let root = repo.root();
+        fs::create_dir(root.join("dir"))?;
+        fs::write(root.join("dir/child"), b"unchanged")?;
+        add::run(&repo, root, &["dir".into()])?;
+        let ours = commit::run(&repo, "main")?;
+        let mut state = MergeState {
+            ours,
+            theirs: ours,
+            destination: "main".into(),
+            source: "topic".into(),
+            unresolved: BTreeSet::from(["dir".into(), "other".into()]),
+            affected: BTreeSet::from(["dir".into(), "other".into(), "auto".into()]),
+            preserve_staged: BTreeSet::new(),
+            starting: false,
+            finished_commit: None,
+        };
+        state.begin(&repo)?;
+        state.unresolved.clear();
+        state.save(&repo)?;
+        let index = Index::read(&repo)?;
+        let scopes = BTreeSet::from(["dir/child".into(), "auto".into()]);
+        write_unstaged(&repo, &index, &scopes, &BTreeSet::new(), false)?;
+        assert_eq!(
+            MergeState::active(&repo)?.unresolved,
+            BTreeSet::from(["dir".into()])
+        );
+        assert_eq!(Index::read(&repo)?, index);
         Ok(())
     }
 }

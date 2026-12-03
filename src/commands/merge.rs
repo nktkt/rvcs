@@ -108,6 +108,20 @@ fn combined_base(store: &ObjectStore, bases: &[ObjectId]) -> Result<MergePlan> {
     Ok(combined)
 }
 
+/// Older merge sessions only persisted the still-unresolved set. Recover the
+/// original set from the two immutable tips, independent of today's refs/index.
+pub(super) fn recompute_conflicts(
+    repo: &Repository,
+    state: &MergeState,
+) -> Result<BTreeSet<String>> {
+    let store = repo.store();
+    let bases = best_bases(&store, state.ours, state.theirs)?;
+    let base = combined_base(&store, &bases)?;
+    let ours = commit_files(&store, state.ours)?;
+    let theirs = commit_files(&store, state.theirs)?;
+    Ok(plan_with_base(&store, &base, &ours, &theirs, &state.source)?.conflicts)
+}
+
 fn merge_error(error: Error) -> Error {
     match error {
         Error::CheckoutConflict(path) => Error::MergeWouldOverwrite(path),

@@ -32,7 +32,12 @@ impl FileMode {
     #[cfg(unix)]
     pub fn from_metadata(metadata: &Metadata) -> Self {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 != 0 {
+        Self::from_unix_mode(metadata.permissions().mode())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_unix_mode(mode: impl Into<u32>) -> Self {
+        if mode.into() & 0o111 != 0 {
             Self::Executable
         } else {
             Self::Regular

@@ -402,6 +402,62 @@ fn status_reports_both_comparisons_and_untracked_paths_in_order() {
 }
 
 #[test]
+fn status_keeps_parent_scans_and_staged_deletions_in_path_order() {
+    let repo = repository();
+    let root = repo.path();
+    fs::create_dir_all(root.join("d/sub/deep")).unwrap();
+    fs::create_dir(root.join("d2")).unwrap();
+    for path in [
+        "00-old",
+        "d-note",
+        "d/a",
+        "d/sub/deep/a",
+        "d/z",
+        "d1-note",
+        "d2/a",
+        "zz-old",
+    ] {
+        fs::write(root.join(path), "initial\n").unwrap();
+    }
+    commit_all(root, "baseline");
+    fs::remove_file(root.join("00-old")).unwrap();
+    fs::remove_file(root.join("zz-old")).unwrap();
+    fs::write(root.join("d/new"), "staged\n").unwrap();
+    run(root, &["add", "00-old", "d/new", "zz-old"]);
+
+    for path in ["d-note", "d/a", "d/z", "d2/a"] {
+        fs::write(root.join(path), "working edit\n").unwrap();
+    }
+    fs::remove_file(root.join("d1-note")).unwrap();
+    fs::remove_dir_all(root.join("d/sub")).unwrap();
+    #[cfg(unix)]
+    let outside = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(outside.path().join("deep")).unwrap();
+        fs::write(outside.path().join("deep/a"), "initial\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("d/sub")).unwrap();
+    }
+
+    assert_eq!(
+        run(root, &["status"]),
+        concat!(
+            "Changes to be committed:\n",
+            "  deleted: 00-old\n",
+            "  added: d/new\n",
+            "  deleted: zz-old\n\n",
+            "Changes not staged for commit:\n",
+            "  modified: d-note\n",
+            "  modified: d/a\n",
+            "  deleted: d/sub/deep/a\n",
+            "  modified: d/z\n",
+            "  deleted: d1-note\n",
+            "  modified: d2/a\n",
+        )
+    );
+}
+
+#[test]
 fn status_untracked_discovery_rechecks_directory_entries_and_index_membership() {
     let temp = repository();
     let root = temp.path();

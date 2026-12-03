@@ -28,14 +28,10 @@ impl FileStamp {
     #[cfg(unix)]
     fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        if !meta.is_file()
-            || meta.ino() == 0
-            || !(0..1_000_000_000).contains(&meta.ctime_nsec())
-            || !(0..1_000_000_000).contains(&meta.mtime_nsec())
-        {
+        if !meta.is_file() {
             return None;
         }
-        Some(Self {
+        Self {
             device: meta.dev(),
             inode: meta.ino(),
             size: meta.len(),
@@ -43,7 +39,39 @@ impl FileStamp {
             mtime_nsec: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
-        })
+        }
+        .validated()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "stat field widths and signedness vary across Unix ABIs"
+    )]
+    fn from_stat(stat: &rustix::fs::Stat) -> Option<Self> {
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+            || stat.st_size < 0
+        {
+            return None;
+        }
+        Self {
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+            size: stat.st_size as u64,
+            mtime: stat.st_mtime as i64,
+            mtime_nsec: stat.st_mtime_nsec as i64,
+            ctime: stat.st_ctime as i64,
+            ctime_nsec: stat.st_ctime_nsec as i64,
+        }
+        .validated()
+    }
+
+    #[cfg(unix)]
+    fn validated(self) -> Option<Self> {
+        (self.inode != 0
+            && (0..1_000_000_000).contains(&self.ctime_nsec)
+            && (0..1_000_000_000).contains(&self.mtime_nsec))
+        .then_some(self)
     }
 
     #[cfg(not(unix))]
@@ -85,9 +113,8 @@ impl StatusCache {
         FileStamp::from_metadata(&fs::symlink_metadata(repo.metadata_dir().join("index")).ok()?)
     }
 
-    fn candidate(&self, entry: &IndexEntry, meta: &fs::Metadata) -> Option<Verified> {
+    fn candidate(&self, entry: &IndexEntry, file: FileStamp, mode: FileMode) -> Option<Verified> {
         let published = self.index_stamp?.mtime;
-        let file = FileStamp::from_metadata(meta)?;
         // A whole-second ctime may come from a coarse/emulated clock. Also
         // avoid the scan's current tick and the index's publication tick.
         if file.ctime <= 0
@@ -95,7 +122,7 @@ impl StatusCache {
             || file.ctime >= self.scan_second
             || file.mtime >= published
             || file.size != entry.size
-            || FileMode::from_metadata(meta) != entry.mode
+            || mode != entry.mode
         {
             return None;
         }
@@ -106,10 +133,35 @@ impl StatusCache {
         })
     }
 
+    fn candidate_from_metadata(&self, entry: &IndexEntry, meta: &fs::Metadata) -> Option<Verified> {
+        self.candidate(
+            entry,
+            FileStamp::from_metadata(meta)?,
+            FileMode::from_metadata(meta),
+        )
+    }
+
     pub(super) fn matches(&self, key: &str, entry: &IndexEntry, meta: &fs::Metadata) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|cached| self.candidate(entry, meta).as_ref() == Some(cached))
+        self.entries.get(key).is_some_and(|cached| {
+            self.candidate_from_metadata(entry, meta).as_ref() == Some(cached)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn matches_stat(
+        &self,
+        key: &str,
+        entry: &IndexEntry,
+        stat: &rustix::fs::Stat,
+    ) -> bool {
+        let Some(cached) = self.entries.get(key) else {
+            return false;
+        };
+        let Some(file) = FileStamp::from_stat(stat) else {
+            return false;
+        };
+        let mode = FileMode::from_unix_mode(stat.st_mode);
+        self.candidate(entry, file, mode).as_ref() == Some(cached)
     }
 
     /// Called only after the bytes read from this same open file matched the
@@ -121,10 +173,10 @@ impl StatusCache {
         before: &fs::Metadata,
         after: &fs::Metadata,
     ) {
-        let Some(verified) = self.candidate(entry, before) else {
+        let Some(verified) = self.candidate_from_metadata(entry, before) else {
             return;
         };
-        if self.candidate(entry, after) == Some(verified)
+        if self.candidate_from_metadata(entry, after) == Some(verified)
             && self.entries.get(key) != Some(&verified)
         {
             self.entries.insert(key.to_owned(), verified);
@@ -133,18 +185,27 @@ impl StatusCache {
     }
 
     pub(super) fn finish(mut self, repo: &Repository, index: &Index) {
-        if self.index_stamp.is_none() {
+        // Hits are always checked against the current ID, mode and file stat.
+        // Defer stale-key cleanup until a save, or until the cache outgrows
+        // the index. An unchanged warm scan needs no second walk of the maps.
+        if self.index_stamp.is_none()
+            || (!self.changed && self.entries.len() <= index.entries.len())
+        {
             return;
         }
-        let old_len = self.entries.len();
+        let mut indexed = index.entries.iter().peekable();
         self.entries.retain(|key, value| {
-            index.entries.get(key).is_some_and(|entry| {
-                value.id == entry.id && value.mode == entry.mode && value.file.size == entry.size
-            })
+            // BTreeMap::retain visits keys in order, so each index key is
+            // advanced over at most once during pruning.
+            while indexed.next_if(|(path, _)| *path < key).is_some() {}
+            indexed
+                .next_if(|(path, _)| *path == key)
+                .is_some_and(|(_, entry)| {
+                    value.id == entry.id
+                        && value.mode == entry.mode
+                        && value.file.size == entry.size
+                })
         });
-        if !self.changed && self.entries.len() == old_len {
-            return;
-        }
         // An overlapping status can publish another verified map; every hit is
         // checked against the current index entry and file stamp independently.
         if Self::index_stamp(repo) != self.index_stamp {
@@ -202,6 +263,21 @@ mod tests {
             return Ok(());
         }
         assert!(cache.matches("tracked", &entry, &meta));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{AtFlags, CWD, statat};
+            let mut stat =
+                statat(CWD, &work, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+            assert!(cache.matches_stat("tracked", &entry, &stat));
+            stat.st_mode ^= 0o111;
+            assert!(!cache.matches_stat("tracked", &entry, &stat));
+            stat.st_mode ^= 0o111;
+            stat.st_ctime_nsec ^= 1;
+            assert!(!cache.matches_stat("tracked", &entry, &stat));
+            let directory = statat(CWD, repo.root(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(std::io::Error::from)?;
+            assert!(!cache.matches_stat("tracked", &entry, &directory));
+        }
         let revised = IndexEntry {
             id: ObjectId([1; 32]),
             ..entry.clone()
@@ -232,6 +308,18 @@ mod tests {
         rebuilt.record("tracked", &entry, &meta, &meta);
         rebuilt.finish(&repo, &index);
         assert!(load_entries(&path).is_some());
+
+        // A cache left over from a larger index still drops deleted paths.
+        let mut oversized = StatusCache::load(&repo);
+        let verified = oversized.entries["tracked"];
+        oversized.entries.insert("removed-before".into(), verified);
+        oversized.entries.insert("z-removed-after".into(), verified);
+        oversized.finish(&repo, &index);
+        let pruned = load_entries(&path).unwrap();
+        assert_eq!(
+            pruned.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["tracked"]
+        );
         Ok(())
     }
 }

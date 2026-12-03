@@ -62,6 +62,8 @@ fn measure(
 
     let mut totals = Vec::with_capacity(SAMPLES);
     let mut trees = Vec::with_capacity(SAMPLES);
+    let mut tracked = Vec::with_capacity(SAMPLES);
+    let mut parent_opens = Vec::with_capacity(SAMPLES);
     let mut scans = Vec::with_capacity(SAMPLES);
     let mut reads = Vec::with_capacity(SAMPLES);
     let mut visited = Vec::with_capacity(SAMPLES);
@@ -92,8 +94,18 @@ fn measure(
                 metrics.untracked_dirs_skipped
             );
         }
+        if cfg!(target_os = "linux") || metrics.tracked_parent_opens > 0 {
+            let leaves = index.entries.len() / FILES_PER_DIR;
+            ensure!(
+                (leaves..=leaves + 1).contains(&metrics.tracked_parent_opens),
+                "{case} sample {sample} opened {} tracked parent directories for {leaves} leaves",
+                metrics.tracked_parent_opens
+            );
+        }
         totals.push(elapsed);
         trees.push(metrics.head_tree);
+        tracked.push(metrics.tracked_scan);
+        parent_opens.push(metrics.tracked_parent_opens);
         scans.push(metrics.untracked_scan);
         reads.push(metrics.content_reads);
         visited.push(metrics.untracked_entries_visited);
@@ -102,11 +114,14 @@ fn measure(
 
     visited.sort_unstable();
     skipped.sort_unstable();
+    parent_opens.sort_unstable();
     println!(
-        "{case:<28} {:>10.3} {:>10.3} {:>10.3} {:>9} {:>9}    {reads:?}",
+        "{case:<28} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>9} {:>9} {:>9}    {reads:?}",
         median_ms(&mut totals),
         median_ms(&mut trees),
+        median_ms(&mut tracked),
         median_ms(&mut scans),
+        parent_opens[SAMPLES / 2],
         visited[SAMPLES / 2],
         skipped[SAMPLES / 2]
     );
@@ -283,8 +298,15 @@ fn main() -> Result<()> {
         println!("Read-count bound skipped on a filesystem without usable subsecond Unix ctime.");
     }
     println!(
-        "{:<28} {:>10} {:>10} {:>10} {:>9} {:>9}    Working files read per run",
-        "Case", "Total ms", "HEAD ms", "Scan ms", "Visited", "Skipped"
+        "{:<28} {:>10} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9}    Working files read per run",
+        "Case",
+        "Total ms",
+        "HEAD ms",
+        "Tracked ms",
+        "Untrack ms",
+        "Dir opens",
+        "Visited",
+        "Skipped"
     );
     measure(
         "Clean",

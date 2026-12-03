@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
-    fs::File,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -10,15 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    Result,
-    diff::head_files,
-    index::{Index, IndexEntry},
-    repo::Repository,
-};
+use crate::{Result, diff::head_files, index::Index, object::TreeEntry, repo::Repository};
 
 use super::merge_state::{MergeState, in_scopes};
 use super::status_cache::StatusCache;
+use super::tracked_files::TrackedFiles;
 use super::untracked_cache::UntrackedCache;
 
 #[derive(Debug, Default)]
@@ -27,6 +22,10 @@ pub struct StatusMetrics {
     pub content_reads: usize,
     /// Time spent resolving HEAD and expanding its committed tree.
     pub head_tree: Duration,
+    /// Time spent checking indexed files on disk, including the content cache.
+    pub tracked_scan: Duration,
+    /// Directory opens for tracked lookups, or zero when using portable path lookups.
+    pub tracked_parent_opens: usize,
     /// Time spent walking the worktree and identifying visible untracked paths.
     pub untracked_scan: Duration,
     /// Entries yielded by the ignore-aware untracked walker, including the root.
@@ -61,32 +60,24 @@ pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
             .is_some_and(|state| in_scopes(&state.unresolved, path))
     };
 
-    let mut staged = Vec::new();
-    let paths: BTreeSet<_> = head.keys().chain(index.entries.keys()).collect();
-    for path in paths {
-        if is_unresolved(path) {
-            continue;
-        }
-        let change = match (head.get(path), index.entries.get(path)) {
-            (None, Some(_)) => "added",
-            (Some(_), None) => "deleted",
-            (Some(old), Some(new)) if (old.id, old.mode) != (new.id, new.mode) => "modified",
-            _ => continue,
-        };
-        staged.push(format!("  {change}: {}", display_path(path)));
-    }
+    let staged = staged_changes(&head, &index, is_unresolved);
+    drop(head);
 
+    let start = Instant::now();
     let mut unstaged = Vec::new();
     let mut cache = StatusCache::load(repo);
+    let mut tracked = TrackedFiles::new(repo)?;
     for (path, entry) in &index.entries {
         if !is_unresolved(path)
             && let Some(change) =
-                working_change(repo, path, entry, &mut cache, &mut metrics.content_reads)?
+                tracked.change(path, entry, &mut cache, &mut metrics.content_reads)?
         {
             unstaged.push(format!("  {change}: {}", display_path(path)));
         }
     }
+    metrics.tracked_parent_opens = tracked.parent_opens;
     cache.finish(repo, &index);
+    metrics.tracked_scan = start.elapsed();
 
     let start = Instant::now();
     let untracked = untracked_files(repo, &index, &index_checksum, is_unresolved, &mut metrics)?;
@@ -130,6 +121,35 @@ pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
         sections.join("\n")
     };
     Ok((output, metrics))
+}
+
+fn staged_changes(
+    head: &BTreeMap<String, TreeEntry>,
+    index: &Index,
+    is_unresolved: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    let mut report = |path: &str, change: &str| {
+        if !is_unresolved(path) {
+            changes.push(format!("  {change}: {}", display_path(path)));
+        }
+    };
+    // Both snapshots are already ordered. Consume HEAD once as the index advances.
+    let mut committed = head.iter().peekable();
+    for (path, new) in &index.entries {
+        while let Some((deleted, _)) = committed.next_if(|(old, _)| *old < path) {
+            report(deleted, "deleted");
+        }
+        match committed.next_if(|(old, _)| *old == path) {
+            None => report(path, "added"),
+            Some((_, old)) if (old.id, old.mode) != (new.id, new.mode) => report(path, "modified"),
+            _ => {}
+        }
+    }
+    for (deleted, _) in committed {
+        report(deleted, "deleted");
+    }
+    changes
 }
 
 fn untracked_files(
@@ -198,37 +218,6 @@ fn untracked_files(
         .into_iter()
         .map(|p| format!("  {}", display_path(&p)))
         .collect())
-}
-
-fn working_change(
-    repo: &Repository,
-    path: &str,
-    entry: &IndexEntry,
-    cache: &mut StatusCache,
-    content_reads: &mut usize,
-) -> Result<Option<&'static str>> {
-    let Some(meta) = repo.working_file(path)? else {
-        return Ok(Some("deleted"));
-    };
-    if !entry.matches_size_and_mode(&meta) {
-        return Ok(Some("modified"));
-    }
-    if cache.matches(path, entry, &meta) {
-        return Ok(None);
-    }
-    // Bind the verified bytes and both stat samples to the same open file,
-    // even if an editor replaces the directory entry during comparison.
-    let file = File::open(repo.root().join(path))?;
-    let before = file.metadata()?;
-    if !before.is_file() || !entry.matches_size_and_mode(&before) {
-        return Ok(Some("modified"));
-    }
-    let same = entry.matches_contents(&file)?;
-    *content_reads += 1;
-    if same {
-        cache.record(path, entry, &before, &file.metadata()?);
-    }
-    Ok((!same).then_some("modified"))
 }
 
 fn display_path(path: &str) -> Cow<'_, str> {

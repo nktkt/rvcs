@@ -29,8 +29,13 @@ fn run(command: Command) -> anyhow::Result<()> {
             commands::add::run(&repo()?, &cwd, &paths).context("staging paths")?
         }
         Command::Restore { staged, paths } => {
-            debug_assert!(staged, "clap requires --staged");
-            commands::restore::run(&repo()?, &cwd, &paths).context("unstaging paths")?
+            let repo = repo()?;
+            if staged {
+                commands::restore::run(&repo, &cwd, &paths).context("unstaging paths")?;
+            } else {
+                commands::restore::worktree(&repo, &cwd, &paths)
+                    .context("restoring working files")?;
+            }
         }
         Command::Commit { message } => writeln!(
             out,

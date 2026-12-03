@@ -12,6 +12,8 @@ pub enum Error {
     AlreadyInitialized(PathBuf),
     #[error("path is outside the repository: {0}")]
     OutsideRepository(PathBuf),
+    #[error("working path is obstructed at {0:?}")]
+    WorktreeObstruction(PathBuf),
     #[error("invalid object ID: {0:?}")]
     InvalidObjectId(String),
     #[error("corrupt object: {0}")]

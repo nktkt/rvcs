@@ -170,6 +170,15 @@ impl Repository {
     /// Inspect each component without traversing symlinks. A directory or a
     /// symlink replacing a tracked ancestor can hide an entire tracked subtree.
     pub(crate) fn working_metadata(&self, key: &str) -> Result<Option<Metadata>> {
+        match self.inspect_working_path(key) {
+            Err(Error::WorktreeObstruction(_)) => Ok(None),
+            result => result,
+        }
+    }
+
+    /// For worktree writes, distinguish a missing path from a symlink or a
+    /// non-directory ancestor that would have to be overwritten.
+    pub(crate) fn inspect_working_path(&self, key: &str) -> Result<Option<Metadata>> {
         if key.is_empty() {
             return Ok(Some(fs::metadata(&self.root)?));
         }
@@ -179,9 +188,9 @@ impl Repository {
         while let Some(component) = components.next() {
             path.push(component);
             match fs::symlink_metadata(&path) {
-                Ok(info) if info.is_symlink() => return Ok(None),
+                Ok(info) if info.is_symlink() => return Err(Error::WorktreeObstruction(path)),
                 Ok(info) if components.peek().is_none() => return Ok(Some(info)),
-                Ok(info) if !info.is_dir() => return Ok(None),
+                Ok(info) if !info.is_dir() => return Err(Error::WorktreeObstruction(path)),
                 Ok(_) => {}
                 Err(e) if missing(&e) => return Ok(None),
                 Err(e) => return Err(e.into()),

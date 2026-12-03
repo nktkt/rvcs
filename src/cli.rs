@@ -21,10 +21,10 @@ pub enum Command {
         #[arg(required = true, num_args = 1..)]
         paths: Vec<PathBuf>,
     },
-    /// Unstage files or directories, keeping working files intact.
+    /// Discard unstaged changes to selected paths, or unstage them with --staged.
     Restore {
         /// Restore selected index entries from the current commit.
-        #[arg(long, required = true)]
+        #[arg(long)]
         staged: bool,
         #[arg(required = true, num_args = 1..)]
         paths: Vec<PathBuf>,

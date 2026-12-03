@@ -40,6 +40,13 @@ pub(super) fn in_scopes(scopes: &BTreeSet<String>, path: &str) -> bool {
             .any(|(end, _)| scopes.contains(&path[..end]))
 }
 
+pub(super) fn overlaps_scopes(scopes: &BTreeSet<String>, path: &str) -> bool {
+    let path = Path::new(path);
+    scopes
+        .iter()
+        .any(|scope| path.starts_with(scope) || Path::new(scope).starts_with(path))
+}
+
 pub(super) fn require_idle(repo: &Repository) -> Result<()> {
     if MergeState::load(repo)?.is_some() {
         return Err(Error::InvalidData(
@@ -86,10 +93,7 @@ pub(super) fn write_unstaged(
     };
     let previous = state.unresolved.clone();
     for root in roots {
-        if scopes
-            .iter()
-            .any(|scope| Path::new(&root).starts_with(scope) || Path::new(scope).starts_with(&root))
-        {
+        if overlaps_scopes(scopes, &root) {
             state.unresolved.insert(root);
         }
     }

@@ -1125,7 +1125,7 @@ fn restore_staged_before_first_commit_preserves_worktree_and_validates_all_paths
     run(root, &["add", "."]);
     let index = root.join(".rvcs/index");
     let original = fs::read(&index).unwrap();
-    fail(root, &["restore", "first"]);
+    fail(root, &["restore"]);
     fail(root, &["restore", "--staged"]);
     fail(root, &["restore", "--staged", "first", "../outside"]);
     assert_eq!(fs::read(index).unwrap(), original);
@@ -1258,4 +1258,158 @@ fn restore_staged_recovers_executable_shape_without_following_a_worktree_symlink
     assert_eq!(after.entries["tool-extra"], staged.entries["tool-extra"]);
     assert_eq!(fs::read_link(tool).unwrap(), outside.path());
     assert_eq!(fs::read(external_file).unwrap(), b"external data\n");
+}
+
+#[test]
+fn restore_recreates_staged_binary_with_its_mode_before_first_commit() {
+    let repo = repository();
+    let root = repo.path();
+    let program = root.join("bin/nested/tool");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(&program, [0xff, 0, 17]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run(root, &["add", "bin"]);
+    let index = fs::read(root.join(".rvcs/index")).unwrap();
+    fs::remove_dir_all(root.join("bin")).unwrap();
+    run(root, &["restore", "bin"]);
+    assert_eq!(fs::read(&program).unwrap(), [0xff, 0, 17]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(program.metadata().unwrap().permissions().mode() & 0o111, 0);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        run(root, &["restore", "bin/nested/tool"]);
+        assert_ne!(program.metadata().unwrap().permissions().mode() & 0o111, 0);
+    }
+    assert_eq!(fs::read(root.join(".rvcs/index")).unwrap(), index);
+}
+
+#[test]
+fn restore_uses_the_index_and_leaves_untracked_and_unselected_files_alone() {
+    let repo = repository();
+    let root = repo.path();
+    let src = root.join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    for path in [
+        "src/nested/edit",
+        "src/nested/gone",
+        "src/nested-extra",
+        "notes",
+    ] {
+        fs::write(root.join(path), "head\n").unwrap();
+    }
+    commit_all(root, "baseline");
+    fs::write(src.join("nested/edit"), "staged version\n").unwrap();
+    fs::remove_file(src.join("nested/gone")).unwrap();
+    run(root, &["add", "src"]);
+    fs::write(src.join("nested/edit"), "discard my working edit\n").unwrap();
+    fs::write(src.join("nested/gone"), "untracked re-creation\n").unwrap();
+    fs::write(src.join("nested/private"), "untracked\n").unwrap();
+    fs::write(src.join("nested-extra"), "outside selected scope\n").unwrap();
+    fs::remove_file(root.join("notes")).unwrap();
+    let index = fs::read(root.join(".rvcs/index")).unwrap();
+
+    fail(&src, &["restore", "nested/gone"]);
+    run(&src, &["restore", "nested", "../notes"]);
+    assert_eq!(
+        fs::read(src.join("nested/edit")).unwrap(),
+        b"staged version\n"
+    );
+    assert_eq!(fs::read(root.join("notes")).unwrap(), b"head\n");
+    assert_eq!(
+        fs::read(src.join("nested/gone")).unwrap(),
+        b"untracked re-creation\n"
+    );
+    assert_eq!(
+        fs::read(src.join("nested/private")).unwrap(),
+        b"untracked\n"
+    );
+    assert_eq!(
+        fs::read(src.join("nested-extra")).unwrap(),
+        b"outside selected scope\n"
+    );
+    assert_eq!(fs::read(root.join(".rvcs/index")).unwrap(), index);
+}
+
+#[test]
+fn restore_preflights_all_paths_before_overwriting_a_working_file() {
+    let repo = repository();
+    let root = repo.path();
+    fs::create_dir(root.join("parent")).unwrap();
+    for path in ["a", "file", "parent/child"] {
+        fs::write(root.join(path), "staged bytes\n").unwrap();
+    }
+    run(root, &["add", "."]);
+    fs::write(root.join("a"), "precious working edit\n").unwrap();
+    let original_index = fs::read(root.join(".rvcs/index")).unwrap();
+    let blocked = |target: &str| {
+        fail(root, &["restore", "a", target]);
+        assert_eq!(
+            fs::read(root.join("a")).unwrap(),
+            b"precious working edit\n"
+        );
+        assert_eq!(fs::read(root.join(".rvcs/index")).unwrap(), original_index);
+    };
+    let outside = tempdir().unwrap();
+    let external = outside.path().join("child");
+    fs::write(&external, "outside contents\n").unwrap();
+    for invalid in ["unknown", ".rvcs/HEAD", external.to_str().unwrap()] {
+        blocked(invalid);
+    }
+
+    fs::remove_file(root.join("file")).unwrap();
+    fs::create_dir(root.join("file")).unwrap();
+    fs::write(root.join("file/untracked"), "keep directory contents\n").unwrap();
+    blocked("file");
+    assert_eq!(
+        fs::read(root.join("file/untracked")).unwrap(),
+        b"keep directory contents\n"
+    );
+
+    let parent = root.join("parent");
+    fs::remove_dir_all(&parent).unwrap();
+    fs::write(&parent, "untracked parent file\n").unwrap();
+    blocked("parent/child");
+    assert_eq!(fs::read(&parent).unwrap(), b"untracked parent file\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::remove_file(&parent).unwrap();
+        symlink(outside.path(), &parent).unwrap();
+        blocked("parent/child");
+        assert_eq!(fs::read_link(&parent).unwrap(), outside.path());
+        fs::remove_dir_all(root.join("file")).unwrap();
+        symlink(&external, root.join("file")).unwrap();
+        blocked("file");
+        assert_eq!(fs::read_link(root.join("file")).unwrap(), external);
+        assert_eq!(fs::read(&external).unwrap(), b"outside contents\n");
+    }
+}
+
+#[test]
+fn restore_protects_only_the_unresolved_merge_scopes() {
+    let repo = repository_with_conflicting_tips();
+    let root = repo.path();
+    fail(root, &["merge", "topic"]);
+    let story = root.join("story");
+    let markers = fs::read(&story).unwrap();
+    fail(root, &["restore", "private", "story"]);
+    fail(root, &["restore", "."]);
+    assert_eq!(fs::read(&story).unwrap(), markers);
+    assert_eq!(
+        fs::read(root.join("private")).unwrap(),
+        b"private working version\n"
+    );
+    assert_eq!(unmerged_paths(root), ["other", "story"]);
+
+    fs::write(&story, "my staged resolution\n").unwrap();
+    run(root, &["add", "story"]);
+    fs::write(&story, "discard this further edit\n").unwrap();
+    run(root, &["restore", "story"]);
+    assert_eq!(fs::read(story).unwrap(), b"my staged resolution\n");
+    assert_eq!(unmerged_paths(root), ["other"]);
 }

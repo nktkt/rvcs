@@ -29,6 +29,8 @@ rvcs status
 
 The last command prints `Working tree clean.`. To set the author for future commits, set `RVCS_AUTHOR_NAME` and `RVCS_AUTHOR_EMAIL` in your environment. The defaults are `Unknown` and `unknown@example.com`.
 
+To discard unstaged edits to `agenda.txt`, review them with `rvcs diff`, then run `rvcs restore agenda.txt`. This writes the staged version back to the working file. The same command recreates an accidentally deleted file, even before the first commit if you have already staged it with `add`.
+
 If you stage an edit to `agenda.txt` too early, run `rvcs restore --staged agenda.txt`. Your edits stay in the working file. Review them with `rvcs diff` and run `rvcs add agenda.txt` when they are ready to commit.
 
 ## Try a merge conflict
@@ -78,6 +80,7 @@ To cancel a merge in progress, run `rvcs merge --abort`. It restores the pre-mer
 | --- | --- |
 | `rvcs init [path]` | Initialize a repository in the given directory or the current directory. |
 | `rvcs add <paths>...` | Stage files, directories, and deletions. Adding a resolved path marks its conflict as resolved. |
+| `rvcs restore <paths>...` | Restore working files from the index. A directory selects its tracked descendants. Unstaged edits to those files are discarded. |
 | `rvcs restore --staged <paths>...` | Reset the selected index entries to the current commit, including entries under a selected directory. Before the first commit, remove them from the index. |
 | `rvcs status` | List staged changes, unstaged changes, untracked files, and unresolved paths. |
 | `rvcs diff` | Compare tracked working files with the index. |
@@ -91,6 +94,8 @@ To cancel a merge in progress, run `rvcs merge --abort`. It restores the pre-mer
 | `rvcs merge --abort` | Cancel a pending merge and restore its starting state. |
 
 Commands find the repository from any subdirectory. Directory walks honor `.gitignore` and `.rvcsignore` and skip `.rvcs/`. To stage a deletion, pass the deleted path or its parent directory to `rvcs add`.
+
+Working-tree restore rejects an untracked path passed explicitly, including a file whose deletion is staged. It also rejects selections that overlap an unresolved conflict or where a file, directory, or symlink obstructs restoration.
 
 During ordinary staging, `add` reuses a blob when the file size, executable mode, and modification time in whole seconds match the index. A same-size edit in the same second can therefore still appear in `rvcs diff` after staging.
 

@@ -287,17 +287,29 @@ mod tests {
         let mut cache = StatusCache::load(&repo);
         let mut scan = TrackedFiles::new(&repo)?;
         let mut fallback = TrackedFiles::from_root(&repo, Err(Errno::OPNOTSUPP))?;
+        let mut fallback_cache = StatusCache::load(&repo);
         let mut reads = 0;
         let mut fallback_reads = 0;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o111))?;
         let file = scan.change("search/file", &entry, &mut cache, &mut reads);
         let link = scan.change("search/link", &entry, &mut cache, &mut reads);
-        let fallback_file = fallback.change("search/file", &entry, &mut cache, &mut fallback_reads);
-        let fallback_link = fallback.change("search/link", &entry, &mut cache, &mut fallback_reads);
+        let fallback_file = fallback.change(
+            "search/file",
+            &entry,
+            &mut fallback_cache,
+            &mut fallback_reads,
+        );
+        let fallback_link = fallback.change(
+            "search/link",
+            &entry,
+            &mut fallback_cache,
+            &mut fallback_reads,
+        );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
         assert_eq!(fallback_file?, None);
         assert_eq!(fallback_link?, Some("deleted"));
         assert_eq!(fallback.parent_opens, 0);
+        assert_eq!(fallback_reads, 1);
         assert_eq!(file?, None);
         assert_eq!(link?, Some("deleted"));
         assert_eq!(reads, 1);

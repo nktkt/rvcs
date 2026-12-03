@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Component, Path},
 };
 
@@ -33,12 +34,20 @@ impl IndexEntry {
     }
 
     pub(crate) fn matches_file(&self, path: &Path, meta: &fs::Metadata) -> Result<bool> {
-        if self.size != meta.len() || (cfg!(unix) && self.mode != FileMode::from_metadata(meta)) {
+        if !self.matches_size_and_mode(meta) {
             return Ok(false);
         }
-        // Same-size edits can share the index's one-second timestamp.
-        let blob = Object::Blob(fs::read(path)?);
-        Ok(ObjectStore::id_for(&blob)? == self.id)
+        self.matches_contents(&fs::File::open(path)?)
+    }
+
+    pub(crate) fn matches_size_and_mode(&self, meta: &fs::Metadata) -> bool {
+        self.size == meta.len() && (!cfg!(unix) || self.mode == FileMode::from_metadata(meta))
+    }
+
+    pub(crate) fn matches_contents(&self, mut file: &fs::File) -> Result<bool> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(ObjectStore::id_for(&Object::Blob(bytes))? == self.id)
     }
 }
 
@@ -71,10 +80,20 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
 impl Index {
     pub fn read(repo: &Repository) -> Result<Self> {
         let bytes = fs::read(repo.metadata_dir().join("index"))?;
+        Self::decode(&bytes)
+    }
+
+    /// Bind derived scan results to the very index snapshot used by status.
+    pub(crate) fn read_with_checksum(repo: &Repository) -> Result<(Self, blake3::Hash)> {
+        let bytes = fs::read(repo.metadata_dir().join("index"))?;
+        Ok((Self::decode(&bytes)?, blake3::hash(&bytes)))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
-        let (index, trailing) = postcard::take_from_bytes::<Self>(&bytes)?;
+        let (index, trailing) = postcard::take_from_bytes::<Self>(bytes)?;
         if !trailing.is_empty() {
             return Err(Error::InvalidData("trailing data in index".into()));
         }

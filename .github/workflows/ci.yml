@@ -31,3 +31,6 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+      - name: Benchmark status on 10,000 files
+        run: cargo bench --bench status

@@ -10,6 +10,18 @@ use crate::{
 use super::merge_state::{MergeState, in_scopes};
 
 pub fn run(repo: &Repository) -> Result<String> {
+    run_observed(repo, || {})
+}
+
+/// Return the status output and the number of successful tracked worktree
+/// content reads used to compare files with the index during this invocation.
+pub fn run_measured(repo: &Repository) -> Result<(String, usize)> {
+    let mut reads = 0;
+    let output = run_observed(repo, || reads += 1)?;
+    Ok((output, reads))
+}
+
+fn run_observed(repo: &Repository, mut on_content_read: impl FnMut()) -> Result<String> {
     let head = head_files(repo)?;
     let index = Index::read(repo)?;
     let merge = MergeState::load(repo)?;
@@ -37,7 +49,7 @@ pub fn run(repo: &Repository) -> Result<String> {
     let mut unstaged = Vec::new();
     for (path, entry) in &index.entries {
         if !is_unresolved(path)
-            && let Some(change) = working_change(repo, path, entry)?
+            && let Some(change) = working_change(repo, path, entry, &mut on_content_read)?
         {
             unstaged.push(format!("  {change}: {}", display_path(path)));
         }
@@ -93,11 +105,15 @@ fn working_change(
     repo: &Repository,
     path: &str,
     entry: &IndexEntry,
+    on_content_read: impl FnOnce(),
 ) -> Result<Option<&'static str>> {
     let Some(meta) = repo.working_file(path)? else {
         return Ok(Some("deleted"));
     };
-    Ok((!entry.matches_file(&repo.root().join(path), &meta)?).then_some("modified"))
+    Ok(
+        (!entry.matches_file_observed(&repo.root().join(path), &meta, on_content_read)?)
+            .then_some("modified"),
+    )
 }
 
 fn display_path(path: &str) -> Cow<'_, str> {
@@ -108,5 +124,50 @@ fn display_path(path: &str) -> Cow<'_, str> {
         Cow::Owned(format!("{path:?}"))
     } else {
         Cow::Borrowed(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::commands::{add, commit, init};
+
+    #[test]
+    fn measured_status_counts_only_tracked_file_contents_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = init::run(dir.path())?;
+        let root = repo.root();
+        for name in ["clean", "same-size", "resized", "missing"] {
+            fs::write(root.join(name), "one")?;
+        }
+        fs::write(root.join("empty"), [])?;
+        #[cfg(unix)]
+        fs::write(root.join("mode-change"), "data")?;
+        add::run(&repo, root, &[".".into()])?;
+        commit::run(&repo, "base")?;
+
+        let same_size = root.join("same-size");
+        let mtime = fs::metadata(&same_size)?.modified()?;
+        fs::write(&same_size, "two")?;
+        fs::File::options()
+            .write(true)
+            .open(same_size)?
+            .set_modified(mtime)?;
+        fs::write(root.join("resized"), "longer data")?;
+        fs::remove_file(root.join("missing"))?;
+        fs::write(root.join("untracked"), "new")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("mode-change"), fs::Permissions::from_mode(0o755))?;
+        }
+        let (output, reads) = run_measured(&repo)?;
+        assert_eq!(reads, 3); // clean, same-size, empty
+        assert!(output.contains("modified: same-size"));
+        assert_eq!(output, run(&repo)?);
+        assert_eq!(run_measured(&repo)?.1, reads);
+        Ok(())
     }
 }

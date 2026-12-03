@@ -33,11 +33,21 @@ impl IndexEntry {
     }
 
     pub(crate) fn matches_file(&self, path: &Path, meta: &fs::Metadata) -> Result<bool> {
+        self.matches_file_observed(path, meta, || {})
+    }
+
+    pub(crate) fn matches_file_observed(
+        &self,
+        path: &Path,
+        meta: &fs::Metadata,
+        on_content_read: impl FnOnce(),
+    ) -> Result<bool> {
         if self.size != meta.len() || (cfg!(unix) && self.mode != FileMode::from_metadata(meta)) {
             return Ok(false);
         }
         // Same-size edits can share the index's one-second timestamp.
         let blob = Object::Blob(fs::read(path)?);
+        on_content_read();
         Ok(ObjectStore::id_for(&blob)? == self.id)
     }
 }

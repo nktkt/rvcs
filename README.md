@@ -116,3 +116,11 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Benchmark status
+
+Run `cargo bench --bench status`. GitHub Actions runs the same workload, checks correctness, and records the measurements in the CI log.
+
+The fixture contains 10,000 tracked 1 KiB files, with 100 files per directory. Three scenarios cover a clean worktree, an edit that changes file size, and a same-size edit with a modification time in the original second. After a warm-up, the benchmark reports the median of five runs per scenario.
+
+Each run calls the same status implementation as the CLI, in process. Timing excludes process startup, fixture setup, and the independent reference calculation used to verify the status output. The content-read count covers reads of tracked working files by the measured implementation and excludes metadata lookups, object-store reads, and reference reads. The benchmark checks correctness without imposing a time threshold.

@@ -1,0 +1,342 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    io::Write,
+    path::PathBuf,
+};
+
+use tempfile::{TempDir, TempPath};
+
+use crate::{
+    Error, Result,
+    index::{Index, IndexEntry, validate_key},
+    object::TreeEntry,
+    repo::{Repository, atomic_write},
+};
+
+pub(super) fn apply<T>(
+    repo: &Repository,
+    removals: &BTreeMap<String, IndexEntry>,
+    writes: &BTreeMap<String, (TreeEntry, Vec<u8>)>,
+    index: &mut Index,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut edit = WorktreeEdit {
+        repo,
+        backup: tempfile::Builder::new()
+            .prefix("checkout-")
+            .tempdir_in(repo.metadata_dir())?,
+        undo: Vec::new(),
+    };
+    let index_path = repo.metadata_dir().join("index");
+    let index_backup = edit.backup.path().join("index");
+    fs::copy(&index_path, &index_backup)?;
+    let result = (|| {
+        let old_dirs = parent_directories(removals.keys());
+        let new_dirs = parent_directories(writes.keys());
+        for (key, expected) in removals {
+            edit.backup_file(key, expected)?;
+        }
+        // A child sorts after its parent. Prune bottom-up, then create top-down.
+        for key in old_dirs
+            .iter()
+            .rev()
+            .filter(|key| !new_dirs.contains(**key))
+        {
+            edit.remove_empty_dir(key)?;
+        }
+        for key in new_dirs {
+            edit.ensure_dir(key)?;
+        }
+        for (key, (entry, bytes)) in writes {
+            let installed = edit.install(key, entry, bytes)?;
+            index.entries.insert(key.clone(), installed);
+        }
+        index.write(repo)?;
+        edit.undo.push(Undo::RestoreIndex);
+        publish()
+    })();
+    result.map_err(|err| edit.rollback(err))
+}
+
+fn parent_directories<'a>(keys: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
+    keys.flat_map(|key| key.match_indices('/').map(|(pos, _)| &key[..pos]))
+        .collect()
+}
+
+struct WorktreeEdit<'a> {
+    repo: &'a Repository,
+    backup: TempDir,
+    undo: Vec<Undo>,
+}
+
+enum Undo {
+    RestoreFile {
+        key: String,
+        backup: PathBuf,
+    },
+    RecreateDir {
+        key: String,
+        permissions: fs::Permissions,
+    },
+    RemoveDir(String),
+    RemoveFile {
+        key: String,
+        installed: fs::Metadata,
+    },
+    RestoreIndex,
+}
+
+impl WorktreeEdit<'_> {
+    /// Validate all ancestor components before touching a worktree entry, also
+    /// during rollback. The leaf itself may legitimately be absent.
+    fn path(&self, key: &str) -> Result<PathBuf> {
+        validate_key(key)?;
+        if let Some((parent, _)) = key.rsplit_once('/')
+            && !self
+                .repo
+                .working_metadata(parent)?
+                .is_some_and(|m| m.is_dir())
+        {
+            return Err(Error::InvalidData(format!(
+                "checkout requires a directory at {parent}"
+            )));
+        }
+        Ok(self.repo.root().join(key))
+    }
+
+    fn backup_file(&mut self, key: &str, expected: &IndexEntry) -> Result<()> {
+        let path = self.path(key)?;
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::InvalidData(format!(
+                "checkout expected a regular file at {key}"
+            )));
+        }
+        let backup = self.backup.path().join("files").join(key);
+        fs::create_dir_all(backup.parent().expect("validated file has a parent"))?;
+        fs::rename(path, &backup)?;
+        self.undo.push(Undo::RestoreFile {
+            key: key.into(),
+            backup: backup.clone(),
+        });
+        // Recheck the very file we moved. A replacement between the initial
+        // conflict check and the rename must be restored, including a symlink.
+        let meta = fs::symlink_metadata(&backup)?;
+        if !meta.is_file() || !expected.matches_file(&backup, &meta)? {
+            return Err(Error::CheckoutConflict(key.into()));
+        }
+        Ok(())
+    }
+
+    fn remove_empty_dir(&mut self, key: &str) -> Result<()> {
+        let path = self.path(key)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() {
+            return Err(Error::InvalidData(format!(
+                "checkout expected a directory at {key}"
+            )));
+        }
+        let permissions = meta.permissions();
+        match fs::remove_dir(path) {
+            Ok(()) => self.undo.push(Undo::RecreateDir {
+                key: key.into(),
+                permissions,
+            }),
+            // Untracked children remain in place. A write at the same path will
+            // subsequently fail its no-clobber installation.
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+
+    fn ensure_dir(&mut self, key: &str) -> Result<()> {
+        let path = self.path(key)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(Error::InvalidData(format!(
+                "checkout would overwrite {key}"
+            ))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(path)?;
+                self.undo.push(Undo::RemoveDir(key.into()));
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn install(&mut self, key: &str, entry: &TreeEntry, bytes: &[u8]) -> Result<IndexEntry> {
+        let path = self.path(key)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".rvcs-checkout-");
+        #[cfg(unix)]
+        builder.permissions({
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if entry.mode == crate::object::FileMode::Executable {
+                0o755
+            } else {
+                0o644
+            };
+            fs::Permissions::from_mode(mode)
+        });
+        let mut temp = builder.tempfile_in(path.parent().expect("validated file has a parent"))?;
+        temp.write_all(bytes)?;
+        let installed = temp.as_file().metadata()?;
+        #[cfg(unix)]
+        if entry.mode == crate::object::FileMode::Executable
+            && entry.mode != crate::object::FileMode::from_metadata(&installed)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The umask may have removed every execute bit. Restore the
+            // recorded executable flag for the owner only in that case.
+            let mut perms = installed.permissions();
+            perms.set_mode(perms.mode() | 0o100);
+            temp.as_file().set_permissions(perms)?;
+        }
+        let file = temp.persist_noclobber(path).map_err(|err| err.error)?;
+        self.undo.push(Undo::RemoveFile {
+            key: key.into(),
+            installed,
+        });
+        let mut indexed = IndexEntry::from_metadata(entry.id, &file.metadata()?)?;
+        indexed.mode = entry.mode;
+        Ok(indexed)
+    }
+
+    fn revert(&self, action: Undo) -> Result<()> {
+        match action {
+            Undo::RestoreFile { key, backup } => {
+                let path = self.path(&key)?;
+                let mut backup = TempPath::try_from_path(backup)?;
+                // Retain the original for recovery if another file blocks restoration.
+                backup.disable_cleanup(true);
+                backup.persist_noclobber(path).map_err(|err| err.error)?;
+            }
+            Undo::RecreateDir { key, permissions } => {
+                let path = self.path(&key)?;
+                fs::create_dir(&path)?;
+                fs::set_permissions(path, permissions)?;
+            }
+            Undo::RemoveDir(key) => fs::remove_dir(self.path(&key)?)?,
+            Undo::RemoveFile { key, installed } => {
+                let path = self.path(&key)?;
+                let current = fs::symlink_metadata(&path)?;
+                if !unchanged_file(&current, &installed)? {
+                    return Err(Error::InvalidData(format!(
+                        "file changed during checkout at {key}"
+                    )));
+                }
+                fs::remove_file(path)?;
+            }
+            Undo::RestoreIndex => atomic_write(
+                &self.repo.metadata_dir().join("index"),
+                &fs::read(self.backup.path().join("index"))?,
+            )?,
+        }
+        Ok(())
+    }
+
+    fn rollback(mut self, original: Error) -> Error {
+        let mut errors = Vec::new();
+        while let Some(action) = self.undo.pop() {
+            if let Err(err) = self.revert(action) {
+                errors.push(err.to_string());
+            }
+        }
+        if errors.is_empty() {
+            return original;
+        }
+        let backups = self.backup.keep();
+        Error::RecoveryRequired(format!(
+            "{original}; checkout rollback failed ({}); backup at {}",
+            errors.join(", "),
+            backups.display()
+        ))
+    }
+}
+
+fn unchanged_file(current: &fs::Metadata, installed: &fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if current.dev() != installed.dev() || current.ino() != installed.ino() {
+            return Ok(false);
+        }
+    }
+    Ok(current.is_file()
+        && current.len() == installed.len()
+        && current.modified()? == installed.modified()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::init;
+    use crate::object::{FileMode, Object, ObjectStore};
+
+    #[test]
+    fn failed_head_update_restores_both_directory_transitions_and_raw_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = init::run(dir.path())?;
+        let root = repo.root();
+        fs::create_dir(root.join("folder"))?;
+        fs::write(root.join("folder/item"), "old child")?;
+        fs::write(root.join("file"), "old parent")?;
+        let old_index = fs::read(repo.metadata_dir().join("index"))?;
+        let old_head = fs::read(repo.metadata_dir().join("HEAD"))?;
+        let id = ObjectStore::id_for(&Object::Blob(vec![1]))?;
+        let entry = TreeEntry {
+            id,
+            mode: FileMode::Regular,
+        };
+        let writes = BTreeMap::from([
+            ("file/child".into(), (entry, vec![1])),
+            ("folder".into(), (entry, vec![1])),
+        ]);
+        let mut removes = BTreeMap::new();
+        for key in ["file", "folder/item"] {
+            let path = root.join(key);
+            let id = ObjectStore::id_for(&Object::Blob(fs::read(&path)?))?;
+            removes.insert(
+                key.into(),
+                IndexEntry::from_metadata(id, &fs::metadata(path)?)?,
+            );
+        }
+        let err = apply(&repo, &removes, &writes, &mut Index::default(), || {
+            crate::refs::switch_head(&repo, "missing-branch")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown branch"), "{err}");
+        assert_eq!(fs::read(root.join("file"))?, b"old parent");
+        assert_eq!(fs::read(root.join("folder/item"))?, b"old child");
+        assert_eq!(fs::read(repo.metadata_dir().join("index"))?, old_index);
+        assert_eq!(fs::read(repo.metadata_dir().join("HEAD"))?, old_head);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_edits_made_after_checkout_preflight() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = init::run(dir.path())?;
+        let path = repo.root().join("tracked");
+        fs::write(&path, "old")?;
+        let id = ObjectStore::id_for(&Object::Blob(fs::read(&path)?))?;
+        let removals = BTreeMap::from([(
+            "tracked".into(),
+            IndexEntry::from_metadata(id, &fs::metadata(&path)?)?,
+        )]);
+        fs::write(&path, "new")?;
+        let err = apply(
+            &repo,
+            &removals,
+            &BTreeMap::new(),
+            &mut Index::default(),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::CheckoutConflict(_)));
+        assert_eq!(fs::read(path)?, b"new");
+        Ok(())
+    }
+}

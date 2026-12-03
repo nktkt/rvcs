@@ -99,6 +99,10 @@ Working-tree restore rejects an untracked path passed explicitly, including a fi
 
 During ordinary staging, `add` reuses a blob when the file size, executable mode, and modification time in whole seconds match the index. A same-size edit in the same second can therefore still appear in `rvcs diff` after staging.
 
+On Unix filesystems with suitable timestamps, `status` saves verified content comparisons in `.rvcs/status-cache`. After reading a file whose contents match its indexed blob, it can reuse that result while the blob, file identity, size, mode and timestamps still match. Files modified in the index publication tick and files with insufficient timestamp precision receive a fresh content check. If the cache is missing or unreadable, `status` can rebuild it from the working files and the existing index.
+
+For untracked-file discovery, `status` can skip the children of a directory it previously verified contains only tracked regular files. It checks every name, including ignored names, before saving the directory's identity and timestamps in `.rvcs/untracked-cache`. A change to the index invalidates those records. A change to the directory makes it eligible for a fresh walk. Directories with subdirectories, ignore files, or untracked entries continue to use the ignore-aware walker. A missing cache or unsupported directory metadata also falls back to the walk.
+
 ## Storage
 
 A branch points to a commit. Each commit references its parent commits and a root tree. Trees map sorted names to subtrees or file blobs and record whether a file is executable. The index holds the staged snapshot as a flat map of repository-relative paths.
@@ -119,8 +123,10 @@ cargo test
 
 ## Benchmark status
 
-Run `cargo bench --bench status`. GitHub Actions runs the same workload, checks correctness, and records the measurements in the CI log.
+Run `cargo bench --bench status` for 10,000 files or `cargo bench --bench status -- --large` for 100,000. GitHub Actions runs both workloads and records the measurements in the CI log.
 
-The fixture contains 10,000 tracked 1 KiB files, with 100 files per directory. Three scenarios cover a clean worktree, an edit that changes file size, and a same-size edit with a modification time in the original second. After a warm-up, the benchmark reports the median of five runs per scenario.
+Both fixtures use 1 KiB tracked files, 100 per directory. In the smaller fixture, 9,999 files have modification times older than the index. One file shares the index timestamp. Three cases exercise a clean worktree, a size-changing edit and a same-size edit with the original timestamp. Each measured run must agree with an independent byte comparison of all files. On supported filesystems, each warm run must read at most one tracked file's contents.
 
-Each run calls the same status implementation as the CLI, in process. Timing excludes process startup, fixture setup, and the independent reference calculation used to verify the status output. The content-read count covers reads of tracked working files by the measured implementation and excludes metadata lookups, object-store reads, and reference reads. The benchmark checks correctness without imposing a time threshold.
+The larger fixture measures clean status across 1,000 distinct directory trees. The benchmark reports medians from five in-process calls after one warm-up. Alongside total status time it reports time spent resolving HEAD and expanding its tree, and time spent scanning for untracked files. Timing excludes process startup, fixture creation and the reference comparison. Read counts cover working file contents.
+
+Both sizes report the number of entries yielded by the untracked walker and the number of verified directories it skipped. After timing, the benchmark creates and removes an untracked file inside a previously tracked-only directory and checks both status reports.

@@ -34,3 +34,6 @@ jobs:
 
       - name: Benchmark status on 10,000 files
         run: cargo bench --bench status
+
+      - name: Measure status phases on 100,000 files
+        run: cargo bench --bench status -- --large

@@ -1,5 +1,6 @@
 pub mod add;
 pub mod branch;
+mod cache_file;
 pub mod checkout;
 mod checkout_worktree;
 pub mod commit;
@@ -13,3 +14,5 @@ mod merge_state;
 mod merge_tree;
 pub mod restore;
 pub mod status;
+mod status_cache;
+mod untracked_cache;

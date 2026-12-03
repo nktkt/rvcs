@@ -401,6 +401,136 @@ fn status_reports_both_comparisons_and_untracked_paths_in_order() {
     assert_eq!(tip(root, "main"), previous_tip);
 }
 
+fn write_with_mtime(path: &Path, bytes: &[u8], mtime: std::time::SystemTime) {
+    fs::write(path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn warmed_status_cache_observes_same_stat_edits_replacements_and_index_changes() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use rvcs::{commands::status::run_measured, repo::Repository};
+
+    let temp = repository();
+    let root = temp.path();
+    let repo = Repository::discover(root).unwrap();
+    let edited = root.join("edited");
+    let replaced = root.join("replaced");
+    let staged = root.join("staged");
+    let baseline = UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789);
+    for path in [&edited, &replaced, &staged] {
+        write_with_mtime(path, b"base", baseline);
+    }
+    commit_all(root, "baseline");
+    write_with_mtime(&staged, b"next", baseline + Duration::from_secs(1));
+
+    // Publish the index in a later filesystem-clock second than the fixture's
+    // newest ctime so the clean files are eligible for a verified cache hit.
+    let latest = staged.metadata().unwrap().ctime() as u64;
+    let next_second = UNIX_EPOCH + Duration::from_secs(latest + 1);
+    if let Ok(delay) = next_second.duration_since(SystemTime::now()) {
+        std::thread::sleep(delay + Duration::from_millis(10));
+    }
+    run(root, &["add", "staged"]);
+    let staged_only = "Changes to be committed:\n  modified: staged\n";
+    assert_eq!(run(root, &["status"]), staged_only);
+    // On filesystems with coarse ctime or no inode identity, the verified
+    // shortcut is unavailable. Those files still require one content read.
+    let unsupported = [&edited, &replaced, &staged]
+        .iter()
+        .filter(|path| {
+            let meta = path.metadata().unwrap();
+            meta.ino() == 0 || meta.ctime_nsec() == 0
+        })
+        .count();
+    assert_eq!(
+        run_measured(&repo).unwrap(),
+        (staged_only.to_owned(), unsupported)
+    );
+
+    write_with_mtime(&edited, b"edit", baseline);
+    assert_eq!(
+        run(root, &["status"]),
+        format!("{staged_only}\nChanges not staged for commit:\n  modified: edited\n")
+    );
+
+    // Replace a verified file with a different inode but the same size and mtime.
+    // add's whole-second stat shortcut keeps the original blob and republishes the index.
+    let replacement = root.join("replacement.tmp");
+    write_with_mtime(&replacement, b"diff", baseline);
+    let old_inode = replaced.metadata().unwrap().ino();
+    fs::rename(replacement, &replaced).unwrap();
+    if old_inode != 0 {
+        assert_ne!(replaced.metadata().unwrap().ino(), old_inode);
+    }
+    fs::write(root.join("also-staged"), b"new file").unwrap();
+    run(root, &["add", "replaced", "also-staged"]);
+    let both_staged = "Changes to be committed:\n  added: also-staged\n  modified: staged\n";
+    assert_eq!(
+        run(root, &["status"]),
+        format!(
+            "{both_staged}\nChanges not staged for commit:\n  modified: edited\n  modified: replaced\n"
+        )
+    );
+
+    // The working file for "staged" still has the verified bytes and stat. Its
+    // index now refers to a different blob, so the old proof cannot be reused.
+    run(root, &["restore", "--staged", "staged"]);
+    assert_eq!(
+        run(root, &["status"]),
+        concat!(
+            "Changes to be committed:\n  added: also-staged\n\n",
+            "Changes not staged for commit:\n  modified: edited\n  modified: replaced\n  modified: staged\n"
+        )
+    );
+}
+
+#[test]
+fn legacy_index_falls_back_to_content_reads_with_missing_or_corrupt_status_cache() {
+    use std::{collections::BTreeMap, time::UNIX_EPOCH};
+
+    use rvcs::{commands::status::run_measured, object::FileMode, repo::Repository};
+
+    let temp = repository();
+    let root = temp.path();
+    let repo = Repository::discover(root).unwrap();
+    let path = root.join("tracked");
+    write_with_mtime(&path, b"base", UNIX_EPOCH);
+    commit_all(root, "baseline");
+    let id = committed_tree(root).entries["tracked"].id;
+
+    // The original postcard format is a flat map, with index entry fields in
+    // the order (object ID, mode, mtime in seconds, size) and no cache fields.
+    let legacy = postcard::to_stdvec(&BTreeMap::from([(
+        "tracked",
+        (id, FileMode::Regular, 0_i64, 4_u64),
+    )]))
+    .unwrap();
+    let index = root.join(".rvcs/index");
+    let cache = root.join(".rvcs/status-cache");
+    fs::write(&index, &legacy).unwrap();
+    write_with_mtime(&path, b"edit", UNIX_EPOCH);
+    let expected = "Changes not staged for commit:\n  modified: tracked\n";
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&cache, b"invalid status cache").unwrap();
+        } else if cache.exists() {
+            fs::remove_file(&cache).unwrap();
+        }
+        assert_eq!(run_measured(&repo).unwrap(), (expected.to_owned(), 1));
+        assert_eq!(run(root, &["status"]), expected);
+        assert_eq!(fs::read(&index).unwrap(), legacy);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn status_reports_mode_only_changes() {

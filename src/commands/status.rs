@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fs::File,
+    time::{Duration, Instant},
+};
 
 use crate::{
     Result,
@@ -8,21 +13,36 @@ use crate::{
 };
 
 use super::merge_state::{MergeState, in_scopes};
+use super::status_cache::StatusCache;
+
+#[derive(Debug, Default)]
+pub struct StatusMetrics {
+    /// Successful reads of tracked worktree file contents.
+    pub content_reads: usize,
+    /// Time spent resolving HEAD and expanding its committed tree.
+    pub head_tree: Duration,
+    /// Time spent walking the worktree and identifying visible untracked paths.
+    pub untracked_scan: Duration,
+}
 
 pub fn run(repo: &Repository) -> Result<String> {
-    run_observed(repo, || {})
+    Ok(run_profiled(repo)?.0)
 }
 
 /// Return the status output and the number of successful tracked worktree
 /// content reads used to compare files with the index during this invocation.
 pub fn run_measured(repo: &Repository) -> Result<(String, usize)> {
-    let mut reads = 0;
-    let output = run_observed(repo, || reads += 1)?;
-    Ok((output, reads))
+    let (output, metrics) = run_profiled(repo)?;
+    Ok((output, metrics.content_reads))
 }
 
-fn run_observed(repo: &Repository, mut on_content_read: impl FnMut()) -> Result<String> {
+pub fn run_profiled(repo: &Repository) -> Result<(String, StatusMetrics)> {
+    let start = Instant::now();
     let head = head_files(repo)?;
+    let mut metrics = StatusMetrics {
+        head_tree: start.elapsed(),
+        ..Default::default()
+    };
     let index = Index::read(repo)?;
     let merge = MergeState::load(repo)?;
     let is_unresolved = |path: &str| {
@@ -47,14 +67,18 @@ fn run_observed(repo: &Repository, mut on_content_read: impl FnMut()) -> Result<
     }
 
     let mut unstaged = Vec::new();
+    let mut cache = StatusCache::load(repo);
     for (path, entry) in &index.entries {
         if !is_unresolved(path)
-            && let Some(change) = working_change(repo, path, entry, &mut on_content_read)?
+            && let Some(change) =
+                working_change(repo, path, entry, &mut cache, &mut metrics.content_reads)?
         {
             unstaged.push(format!("  {change}: {}", display_path(path)));
         }
     }
+    cache.finish(repo, &index);
 
+    let start = Instant::now();
     let mut visible = BTreeSet::new();
     repo.collect_files([repo.root().to_owned()].into(), &mut visible)?;
     let untracked = visible
@@ -62,6 +86,7 @@ fn run_observed(repo: &Repository, mut on_content_read: impl FnMut()) -> Result<
         .filter(|path| !index.entries.contains_key(path) && !is_unresolved(path))
         .map(|path| format!("  {}", display_path(&path)))
         .collect();
+    metrics.untracked_scan = start.elapsed();
 
     let mut sections = Vec::new();
     let mut unmerged = Vec::new();
@@ -95,25 +120,43 @@ fn run_observed(repo: &Repository, mut on_content_read: impl FnMut()) -> Result<
             sections.push(format!("{heading}\n{}\n", lines.join("\n")));
         }
     }
-    if sections.is_empty() {
-        return Ok("Working tree clean.\n".to_owned());
-    }
-    Ok(sections.join("\n"))
+    let output = if sections.is_empty() {
+        "Working tree clean.\n".to_owned()
+    } else {
+        sections.join("\n")
+    };
+    Ok((output, metrics))
 }
 
 fn working_change(
     repo: &Repository,
     path: &str,
     entry: &IndexEntry,
-    on_content_read: impl FnOnce(),
+    cache: &mut StatusCache,
+    content_reads: &mut usize,
 ) -> Result<Option<&'static str>> {
     let Some(meta) = repo.working_file(path)? else {
         return Ok(Some("deleted"));
     };
-    Ok(
-        (!entry.matches_file_observed(&repo.root().join(path), &meta, on_content_read)?)
-            .then_some("modified"),
-    )
+    if !entry.matches_size_and_mode(&meta) {
+        return Ok(Some("modified"));
+    }
+    if cache.matches(path, entry, &meta) {
+        return Ok(None);
+    }
+    // Bind the verified bytes and both stat samples to the same open file,
+    // even if an editor replaces the directory entry during comparison.
+    let file = File::open(repo.root().join(path))?;
+    let before = file.metadata()?;
+    if !before.is_file() || !entry.matches_size_and_mode(&before) {
+        return Ok(Some("modified"));
+    }
+    let same = entry.matches_contents(&file)?;
+    *content_reads += 1;
+    if same {
+        cache.record(path, entry, &before, &file.metadata()?);
+    }
+    Ok((!same).then_some("modified"))
 }
 
 fn display_path(path: &str) -> Cow<'_, str> {
@@ -147,6 +190,12 @@ mod tests {
         fs::write(root.join("mode-change"), "data")?;
         add::run(&repo, root, &[".".into()])?;
         commit::run(&repo, "base")?;
+        // Keep the fixture's fresh files in the ambiguous timestamp window,
+        // including on a slow run that crosses a clock tick during setup.
+        fs::File::options()
+            .write(true)
+            .open(repo.metadata_dir().join("index"))?
+            .set_modified(std::time::UNIX_EPOCH)?;
 
         let same_size = root.join("same-size");
         let mtime = fs::metadata(&same_size)?.modified()?;

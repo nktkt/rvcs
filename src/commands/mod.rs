@@ -13,3 +13,4 @@ mod merge_state;
 mod merge_tree;
 pub mod restore;
 pub mod status;
+mod status_cache;

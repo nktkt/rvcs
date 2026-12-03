@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Component, Path},
 };
 
@@ -33,22 +34,20 @@ impl IndexEntry {
     }
 
     pub(crate) fn matches_file(&self, path: &Path, meta: &fs::Metadata) -> Result<bool> {
-        self.matches_file_observed(path, meta, || {})
-    }
-
-    pub(crate) fn matches_file_observed(
-        &self,
-        path: &Path,
-        meta: &fs::Metadata,
-        on_content_read: impl FnOnce(),
-    ) -> Result<bool> {
-        if self.size != meta.len() || (cfg!(unix) && self.mode != FileMode::from_metadata(meta)) {
+        if !self.matches_size_and_mode(meta) {
             return Ok(false);
         }
-        // Same-size edits can share the index's one-second timestamp.
-        let blob = Object::Blob(fs::read(path)?);
-        on_content_read();
-        Ok(ObjectStore::id_for(&blob)? == self.id)
+        self.matches_contents(&fs::File::open(path)?)
+    }
+
+    pub(crate) fn matches_size_and_mode(&self, meta: &fs::Metadata) -> bool {
+        self.size == meta.len() && (!cfg!(unix) || self.mode == FileMode::from_metadata(meta))
+    }
+
+    pub(crate) fn matches_contents(&self, mut file: &fs::File) -> Result<bool> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(ObjectStore::id_for(&Object::Blob(bytes))? == self.id)
     }
 }
 

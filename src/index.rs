@@ -80,10 +80,20 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
 impl Index {
     pub fn read(repo: &Repository) -> Result<Self> {
         let bytes = fs::read(repo.metadata_dir().join("index"))?;
+        Self::decode(&bytes)
+    }
+
+    /// Bind derived scan results to the very index snapshot used by status.
+    pub(crate) fn read_with_checksum(repo: &Repository) -> Result<(Self, blake3::Hash)> {
+        let bytes = fs::read(repo.metadata_dir().join("index"))?;
+        Ok((Self::decode(&bytes)?, blake3::hash(&bytes)))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
-        let (index, trailing) = postcard::take_from_bytes::<Self>(&bytes)?;
+        let (index, trailing) = postcard::take_from_bytes::<Self>(bytes)?;
         if !trailing.is_empty() {
             return Err(Error::InvalidData("trailing data in index".into()));
         }
